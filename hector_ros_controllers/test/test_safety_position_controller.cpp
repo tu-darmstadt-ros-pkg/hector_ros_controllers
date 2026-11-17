@@ -736,8 +736,7 @@ TEST_F( SafetyPositionControllerTest, QpDebugIsPublishedOffTheControlThread )
   ::testing::Mock::VerifyAndClearExpectations( qp_debug_mock.get() );
 
   hector_ros_controllers_msgs::msg::SafetyQpDebug msg;
-  EXPECT_CALL( *qp_debug_mock, publish( ::testing::_ ) )
-      .WillOnce( ::testing::SaveArg<0>( &msg ) );
+  EXPECT_CALL( *qp_debug_mock, publish( ::testing::_ ) ).WillOnce( ::testing::SaveArg<0>( &msg ) );
   controller_->diagnostics_->publishDebug();
   controller_->diagnostics_->publishDebug();
   ::testing::Mock::VerifyAndClearExpectations( qp_debug_mock.get() );
@@ -816,8 +815,8 @@ TEST_F( SafetyPositionControllerTest, ReactivationDoesNotRepublishThePreviousCap
   const auto node_name = std::string( node->get_fully_qualified_name() );
   auto qp_debug_mock = rtest::findPublisher<hector_ros_controllers_msgs::msg::SafetyQpDebug>(
       node, node_name + "/qp_debug" );
-  auto in_mock =
-      rtest::findPublisher<sensor_msgs::msg::JointState>( node, node_name + "/debug_in_joint_states" );
+  auto in_mock = rtest::findPublisher<sensor_msgs::msg::JointState>(
+      node, node_name + "/debug_in_joint_states" );
   auto marker_mock = rtest::findPublisher<visualization_msgs::msg::MarkerArray>(
       node, node_name + "/debug_collision_geometry" );
   ASSERT_TRUE( qp_debug_mock && in_mock && marker_mock );
@@ -861,13 +860,15 @@ TEST_F( SafetyPositionControllerTest, DebugIsPublishedWithoutHoldingTheModelLock
   ASSERT_TRUE( qp_debug_mock && marker_mock );
 
   const auto lockable_elsewhere = []( std::mutex &mutex ) {
-    return std::async( std::launch::async, [&mutex]() {
-             if ( !mutex.try_lock() ) {
-               return false;
-             }
-             mutex.unlock();
-             return true;
-           } ).get();
+    return std::async( std::launch::async,
+                       [&mutex]() {
+                         if ( !mutex.try_lock() ) {
+                           return false;
+                         }
+                         mutex.unlock();
+                         return true;
+                       } )
+        .get();
   };
   bool qp_lock_free = false, marker_lock_free = false;
   EXPECT_CALL( *qp_debug_mock, publish( ::testing::_ ) ).WillOnce( [&]( const auto & ) {
