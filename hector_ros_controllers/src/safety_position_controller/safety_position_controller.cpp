@@ -210,6 +210,7 @@ SafetyPositionController::on_configure( const rclcpp_lifecycle::State & )
                  joint.c_str() );
   }
 
+  log_parameters();
   return controller_interface::CallbackReturn::SUCCESS;
 }
 
@@ -298,17 +299,6 @@ SafetyPositionController::on_activate( const rclcpp_lifecycle::State & )
   // reads them from executor threads, so they must not be written while it can run.
   diagnostics_->configure( params_.joints, stiff_current_limits_, compliant_current_limits_,
                            static_cast<std::size_t>( params_.qp_max_pair_constraints ) );
-
-  RCLCPP_INFO( get_node()->get_logger(),
-               "SafetyPositionController config: joints=%zu, collisions=%s, broadphase=%s, "
-               "padding=%.4f, safety_zone=%.4f, cache_eps=%.1e, debug_viz=%s, "
-               "publish_distances=%s, hold_unrequested=%s",
-               params_.joints.size(), params_.check_self_collisions ? "ON" : "OFF",
-               params_.use_broadphase ? "ON" : "OFF", params_.collision_padding,
-               params_.collision_safety_zone, params_.collision_cache_epsilon,
-               params_.debug_visualize_collisions ? "ON" : "OFF",
-               params_.publish_collision_distances ? "ON" : "OFF",
-               params_.hold_unrequested_joints ? "ON" : "OFF" );
 
   if ( !setup_pipeline_on_activate() ) {
     return controller_interface::CallbackReturn::ERROR;
@@ -663,11 +653,6 @@ bool SafetyPositionController::setup_pipeline_on_activate()
                  params_.stall_park_timeout, params_.qp_stall_timeout );
   }
 
-  RCLCPP_INFO( get_node()->get_logger(),
-               "Safety QP: joints=%zu, xi=%.2f, max_pairs=%ld, decel_scale=%.1f, "
-               "crawl=%.2f, leash(ref=%.2fs, track=%.2frad)",
-               n, params_.qp_damper_xi, params_.qp_max_pair_constraints, params_.deceleration_scale,
-               params_.qp_contact_crawl_speed, params_.reference_leash_time, params_.tracking_leash );
   return true;
 }
 
@@ -825,6 +810,26 @@ bool SafetyPositionController::wait_for_srdf()
     }
   }
   return true;
+}
+
+void SafetyPositionController::log_parameters() const
+{
+  RCLCPP_INFO( get_node()->get_logger(),
+               "SafetyPositionController config: joints=%zu, collisions=%s, broadphase=%s, "
+               "padding=%.4f, safety_zone=%.4f, cache_eps=%.1e, debug_viz=%s, "
+               "publish_distances=%s, hold_unrequested=%s",
+               params_.joints.size(), params_.check_self_collisions ? "ON" : "OFF",
+               params_.use_broadphase ? "ON" : "OFF", params_.collision_padding,
+               params_.collision_safety_zone, params_.collision_cache_epsilon,
+               params_.debug_visualize_collisions ? "ON" : "OFF",
+               params_.publish_collision_distances ? "ON" : "OFF",
+               params_.hold_unrequested_joints ? "ON" : "OFF" );
+  RCLCPP_INFO( get_node()->get_logger(),
+               "Safety QP: joints=%zu, xi=%.2f, max_pairs=%ld, decel_scale=%.1f, "
+               "crawl=%.2f, leash(ref=%.2fs, track=%.2frad)",
+               params_.joints.size(), params_.qp_damper_xi, params_.qp_max_pair_constraints,
+               params_.deceleration_scale, params_.qp_contact_crawl_speed,
+               params_.reference_leash_time, params_.tracking_leash );
 }
 
 void SafetyPositionController::publish_status()

@@ -167,6 +167,9 @@ private:
    */
   bool wait_for_srdf();
 
+  /// Log the configuration. From on_configure only, activation runs on every mode switch.
+  void log_parameters() const;
+
   /// Publish ~/status via diagnostics with the current controller flags.
   void publish_status();
 

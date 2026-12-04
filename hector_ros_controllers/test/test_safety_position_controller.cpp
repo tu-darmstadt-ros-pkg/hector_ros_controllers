@@ -1,3 +1,4 @@
+#include "log_capture.hpp"
 #include "test_helpers.hpp"
 #include <algorithm>
 
@@ -1042,6 +1043,28 @@ TEST_F( SafetyPositionControllerTest, RepeatedActivateDeactivateCycles )
     // The subscription outlives the activation
     EXPECT_TRUE( controller_->joints_command_subscriber_ != nullptr );
   }
+}
+
+TEST_F( SafetyPositionControllerTest, ConfigurationIsLoggedOnConfigureOnly )
+{
+  // Activation runs on every mode switch, so repeating the configuration there is noise
+  initController();
+  hector_test::LogCapture log;
+  configureController();
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_INFO, "SafetyPositionController config" ), 1u );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_INFO, "Safety QP:" ), 1u );
+  setupHardwareInterfaces();
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+
+  log.clear();
+  activateController();
+  deactivateController();
+  activateController();
+  deactivateController();
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_INFO, "SafetyPositionController config" ), 0u )
+      << log.text( RCUTILS_LOG_SEVERITY_INFO );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_INFO, "Safety QP:" ), 0u );
 }
 
 TEST_F( SafetyPositionControllerTest, BusyStateHandleSkipsTheCycleWithoutFailing )
