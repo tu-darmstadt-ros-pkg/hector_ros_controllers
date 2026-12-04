@@ -684,6 +684,7 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
                  collision_observer_->lastMinDistance(), pairs_str.c_str() );
     status_event = true;
   }
+  status_event |= snapshot.collision_ended;
   if ( snapshot.observation.checks_active && !snapshot.observation.state_valid ) {
     // The collision state is as unobservable as a failed controlled-joint read: feed
     // the same watchdog so a dead encoder on an uncontrolled joint also parks on

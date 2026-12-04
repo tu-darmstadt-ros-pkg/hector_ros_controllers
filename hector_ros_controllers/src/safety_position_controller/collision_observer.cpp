@@ -100,10 +100,13 @@ CollisionObserver::observe( const bool checks_active, const std::vector<double> 
   last_safety_zone_pairs_ = &cc_result.safety_zone_pairs;
   snapshot.observation.in_collision = cc_result.in_collision;
 
+  // The QP holds the arm right at the padding, so leaving it needs a margin
   if ( cc_result.in_collision ) {
     snapshot.collision_started = !was_in_collision_;
     was_in_collision_ = true;
-  } else {
+  } else if ( was_in_collision_ &&
+              cc_result.min_distance > checker_->collisionPadding() + kContactReleaseMargin ) {
+    snapshot.collision_ended = true;
     was_in_collision_ = false;
   }
 

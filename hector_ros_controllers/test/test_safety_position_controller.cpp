@@ -2367,6 +2367,40 @@ TEST_F( SafetyPositionControllerCollisionTest, ParkEventPublishesTheParkedState 
   EXPECT_TRUE( captured.parked ) << "the park event must publish parked=true";
 }
 
+TEST_F( SafetyPositionControllerCollisionTest, LeavingThePaddingPublishesTheStatus )
+{
+  // Without a status timer the last event would keep reporting the contact
+  constexpr double kPadding = 0.01; // below the constant base_link<->link1 clearance
+  initWithCollisions( {}, "test_robot_collision.urdf",
+                      { rclcpp::Parameter( "collision_padding", kPadding ),
+                        rclcpp::Parameter( "status_publish_rate", 0.0 ) } );
+  configureWithSrdf();
+  setupHardwareInterfaces();
+  findMocks();
+  SafetyPositionControllerStatus captured;
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) )
+      .WillRepeatedly( [&captured]( const auto &msg ) { captured = msg; } );
+  activateController();
+
+  hw_state_values_.fill( 0.0 );
+  const auto run = [this]( double joint2_reference ) {
+    hector_test::reference( *controller_, 0 ) = 0.0;
+    hector_test::reference( *controller_, 1 ) = joint2_reference;
+    hector_test::reference( *controller_, 2 ) = 0.0;
+    for ( int cycle = 0; cycle < 300; ++cycle ) {
+      ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+      for ( size_t j = 0; j < 3; ++j ) {
+        setStateValue( controlled_joints_[j], hw_cmd_values_[j] );
+      }
+    }
+  };
+  run( M_PI ); // folds into a self-collision, the QP holds at the padding
+  ASSERT_LT( captured.min_collision_distance, kPadding + 1e-3 );
+  run( 0.0 );
+  EXPECT_GT( captured.min_collision_distance,
+             kPadding + safety_position_controller::CollisionObserver::kContactReleaseMargin );
+}
+
 TEST_F( SafetyPositionControllerCollisionTest, QpModeJointDeviationBoxWiring )
 {
   // The per-joint deviation box must be centered on the LEASHED reference and widened

@@ -22,6 +22,7 @@
 
 #include "log_capture.hpp"
 #include "safety_position_controller/collision_checker.hpp"
+#include "safety_position_controller/collision_observer.hpp"
 
 #include <coal/shape/geometric_shapes.h>
 
@@ -1044,6 +1045,34 @@ TEST_F( CollisionCheckerTest, PairBudgetWarnsOnlyWhenCrossed )
   checker->setSafetyZoneThreshold( 10.0 );
   checker->checkCollisionQ( q_a );
   EXPECT_EQ( over_budget_warnings(), 2u ) << "crossing the budget again warns again";
+}
+
+TEST_F( CollisionCheckerTest, ContactEdgeNeedsTheReleaseMarginToEnd )
+{
+  // The QP holds the arm right at the padding, where the distance flickers across it
+  auto checker = makeChecker();
+  std::vector<std::string> joints;
+  for ( pinocchio::JointIndex jid = 1; jid < ref_model_.joints.size(); ++jid ) {
+    joints.push_back( ref_model_.names[jid] );
+  }
+  safety_position_controller::CollisionObserver observer( checker.get(), joints, {}, {} );
+  const std::vector<double> positions( joints.size(), 0.0 );
+  constexpr double kMargin = safety_position_controller::CollisionObserver::kContactReleaseMargin;
+  const double d = checker->checkCollisionQ( toQ( *checker, {} ) ).min_distance;
+  ASSERT_GT( d, 2.0 * kMargin );
+  const auto observeWithPadding = [&]( double padding ) {
+    checker->updateCollisionPadding( padding );
+    return observer.observe( true, positions, true, Eigen::VectorXd(), 0.05 );
+  };
+
+  EXPECT_TRUE( observeWithPadding( d + 0.001 ).collision_started );
+  const auto released = observeWithPadding( d - 0.5 * kMargin );
+  EXPECT_FALSE( released.observation.in_collision );
+  EXPECT_FALSE( released.collision_ended ) << "still within the release margin";
+  EXPECT_FALSE( observeWithPadding( d + 0.001 ).collision_started ) << "same contact episode";
+
+  EXPECT_TRUE( observeWithPadding( d - 2.0 * kMargin ).collision_ended );
+  EXPECT_TRUE( observeWithPadding( d + 0.001 ).collision_started ) << "a new episode";
 }
 
 TEST_F( CollisionCheckerTest, FilterKeepsExactlyTheInfluenceablePairs )
