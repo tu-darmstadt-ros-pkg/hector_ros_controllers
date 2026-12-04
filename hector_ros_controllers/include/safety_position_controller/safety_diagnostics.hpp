@@ -71,7 +71,7 @@ public:
     double stall_time{ 0.0 };        ///< [s]
     std::size_t pair_index{ kNone }; ///< closest pair of a contact
     std::size_t num_pairs{ 0 };      ///< pairs within the padding at contact start
-    BlockedJoint blocked;            ///< stall, park and blocked direction
+    BlockedJoint blocked{};          ///< stall, park and blocked direction
   };
 
   /// Controller-owned flags read at publish time (they live in atomics on the controller).
