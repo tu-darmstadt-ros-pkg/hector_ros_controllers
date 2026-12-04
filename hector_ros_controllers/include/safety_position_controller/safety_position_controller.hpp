@@ -115,7 +115,8 @@ public:
 
   /**
    * @brief Main step: read states → safety pipeline (QP)
-   * → (optional) set current limits → write commands.
+   * → (optional) set current limits → write commands. Events are only recorded here,
+   * publish_events() publishes them.
    * @return always OK. A handle locked by another thread (async hardware components)
    * only skips that cycle: ERROR would make the controller manager deactivate this
    * controller together with its whole chain. Configuration faults are caught in
@@ -173,7 +174,8 @@ private:
   /// Publish ~/status via diagnostics with the current controller flags.
   void publish_status();
 
-  /// Log the safety events the control thread recorded. Non-realtime.
+  /// Log the safety events the control thread recorded and publish the status they
+  /// call for. Non-realtime.
   void publish_events();
 
   /**
@@ -299,6 +301,7 @@ private:
   // Periodic status timer
   rclcpp::TimerBase::SharedPtr status_timer_;
   rclcpp::TimerBase::SharedPtr event_timer_; ///< publishes the safety events off the control thread
+  std::atomic<bool> status_event_pending_{ false }; ///< an event since the last publish_events()
 
   static constexpr int throttle_logging_msg = 10000; ///< ms; throttle for WARN/ERROR logs
 };

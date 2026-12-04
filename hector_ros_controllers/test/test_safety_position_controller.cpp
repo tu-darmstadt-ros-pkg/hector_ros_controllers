@@ -1182,6 +1182,7 @@ TEST_F( SafetyPositionControllerTest, ProlongedBusyStateHandleParksOnRecovery )
 
   // Recovery: the pre-failure reference (still 1.0) is abandoned, the limb holds
   ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  controller_->publish_events();
   EXPECT_TRUE( controller_->pipeline_->parked() )
       << "recovery after a prolonged state-read failure must park";
   EXPECT_TRUE( captured.parked )
@@ -2164,6 +2165,7 @@ TEST_F( SafetyPositionControllerCollisionTest, ProlongedUncontrolledJointOutageP
   publishes = 0;
   for ( int i = 0; i < 15; ++i ) {
     ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+    controller_->publish_events();
     setStateValue( "joint1", hw_cmd_values_[0] );
   }
   EXPECT_LE( publishes, 2 ) << "the fault is an event, not a per-cycle publish";
@@ -2181,6 +2183,7 @@ TEST_F( SafetyPositionControllerCollisionTest, ProlongedUncontrolledJointOutageP
   setStateValue( "joint4", 0.0 );
 
   ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  controller_->publish_events();
   EXPECT_TRUE( controller_->pipeline_->parked() )
       << "an uncontrolled-joint outage must park on recovery like a controlled one";
   EXPECT_NEAR( hw_cmd_values_[0], held_during_outage, 1e-9 )
@@ -2189,6 +2192,7 @@ TEST_F( SafetyPositionControllerCollisionTest, ProlongedUncontrolledJointOutageP
   publishes = 0;
   for ( int i = 0; i < 20; ++i ) {
     ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+    controller_->publish_events();
   }
   EXPECT_EQ( publishes, 0 ) << "the recovery park publishes once, not every cycle";
 }
@@ -2363,6 +2367,7 @@ TEST_F( SafetyPositionControllerCollisionTest, ParkEventPublishesTheParkedState 
     for ( size_t j = 0; j < 3; ++j ) { setStateValue( controlled_joints_[j], hw_cmd_values_[j] ); }
   }
   ASSERT_TRUE( controller_->pipeline_->parked() ) << "did not park within 600 cycles";
+  controller_->publish_events();
   EXPECT_TRUE( captured.stalled );
   EXPECT_TRUE( captured.parked ) << "the park event must publish parked=true";
 }
@@ -2389,6 +2394,7 @@ TEST_F( SafetyPositionControllerCollisionTest, LeavingThePaddingPublishesTheStat
     hector_test::reference( *controller_, 2 ) = 0.0;
     for ( int cycle = 0; cycle < 300; ++cycle ) {
       ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+      controller_->publish_events();
       for ( size_t j = 0; j < 3; ++j ) {
         setStateValue( controlled_joints_[j], hw_cmd_values_[j] );
       }
@@ -2550,6 +2556,53 @@ class SafetyPositionControllerAllocationTest
     : public SafetyPositionControllerTest,
       public ::testing::WithParamInterface<std::tuple<bool, bool>>
 {
+public:
+  /// Init with collision checking, debug output and broadphase as the parameters say.
+  /// @return false if this build cannot be allocation-free
+  bool initForAllocationTest( const std::vector<rclcpp::Parameter> &extra_params = {} )
+  {
+    const bool debug = std::get<0>( GetParam() );
+    const bool broadphase = std::get<1>( GetParam() );
+#ifndef NDEBUG
+    if ( broadphase ) {
+      // pinocchio's BroadPhaseManager::update() asserts a validity check that copies its
+      // object list, only builds with NDEBUG are allocation-free
+      return false;
+    }
+#endif
+    std::vector<rclcpp::Parameter> params = {
+        rclcpp::Parameter( "publish_qp_debug", debug ),
+        rclcpp::Parameter( "publish_debug_joint_states", debug ),
+        rclcpp::Parameter( "debug_visualize_collisions", debug ),
+        rclcpp::Parameter( "collision_visualization_rate", 0.0 ),
+        rclcpp::Parameter( "use_broadphase", broadphase ),
+        rclcpp::Parameter( "collision_safety_zone", 0.5 ) };
+    params.insert( params.end(), extra_params.begin(), extra_params.end() );
+    initController( {}, true, false, "test_robot_collision.urdf", params );
+    configureController();
+    setupHardwareInterfaces();
+    findMocks();
+    EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+    activateController();
+    return true;
+  }
+
+  /// One update with the hardware following its command. @return its heap allocations
+  long countedUpdate()
+  {
+    allocation_counter::count = 0;
+    allocation_counter::counting = true;
+    const auto result = callUpdate();
+    allocation_counter::counting = false;
+    EXPECT_EQ( result, controller_interface::return_type::OK );
+    followCommands();
+    // Off the control thread, so outside the count
+    if ( std::get<0>( GetParam() ) ) {
+      controller_->diagnostics_->publishDebug();
+    }
+    controller_->publish_events();
+    return allocation_counter::count;
+  }
 };
 
 TEST_P( SafetyPositionControllerAllocationTest, SteadyStateUpdateDoesNotAllocate )
@@ -2557,45 +2610,54 @@ TEST_P( SafetyPositionControllerAllocationTest, SteadyStateUpdateDoesNotAllocate
   // The update runs on the realtime thread: an allocation can take a lock or a page
   // fault and miss the cycle deadline. Collision checking, the QP and the debug capture
   // must all reuse storage sized at activation. The first cycles may still size it.
-  const bool debug = std::get<0>( GetParam() );
-  const bool broadphase = std::get<1>( GetParam() );
-#ifndef NDEBUG
-  if ( broadphase ) {
-    GTEST_SKIP() << "pinocchio's BroadPhaseManager::update() asserts a validity check that "
-                    "copies its object list; only builds with NDEBUG are allocation-free";
+  if ( !initForAllocationTest() ) {
+    GTEST_SKIP() << "broadphase is allocation-free only with NDEBUG";
   }
-#endif
-  initController( {}, true, false, "test_robot_collision.urdf",
-                  { rclcpp::Parameter( "publish_qp_debug", debug ),
-                    rclcpp::Parameter( "publish_debug_joint_states", debug ),
-                    rclcpp::Parameter( "debug_visualize_collisions", debug ),
-                    rclcpp::Parameter( "collision_visualization_rate", 0.0 ),
-                    rclcpp::Parameter( "use_broadphase", broadphase ),
-                    rclcpp::Parameter( "collision_safety_zone", 0.5 ) } );
-  configureController();
-  setupHardwareInterfaces();
-  findMocks();
-  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
-  activateController();
-
   int allocating_cycles = 0;
   for ( int i = 0; i < 600; ++i ) {
     const double t = 0.02 * i;
     hector_test::reference( *controller_, 0 ) = 0.8 * std::sin( t );
     hector_test::reference( *controller_, 1 ) = 0.8 * std::cos( 0.7 * t );
     hector_test::reference( *controller_, 2 ) = 0.5 * std::sin( 1.3 * t );
-    allocation_counter::count = 0;
-    allocation_counter::counting = i >= 50;
-    const auto result = callUpdate();
-    allocation_counter::counting = false;
-    ASSERT_EQ( result, controller_interface::return_type::OK );
-    allocating_cycles += allocation_counter::count > 0 ? 1 : 0;
-    followCommands();
-    if ( debug ) {
-      controller_->diagnostics_->publishDebug();
-    }
+    const long allocations = countedUpdate();
+    allocating_cycles += i >= 50 && allocations > 0 ? 1 : 0;
   }
   EXPECT_EQ( allocating_cycles, 0 );
+}
+
+TEST_P( SafetyPositionControllerAllocationTest, SafetyEventsDoNotAllocate )
+{
+  // Contact, stall, park and their releases happen on the control thread too
+  if ( !initForAllocationTest( { rclcpp::Parameter( "collision_padding", 0.01 ),
+                                 rclcpp::Parameter( "collision_safety_zone", 0.05 ),
+                                 rclcpp::Parameter( "stall_park_timeout", 2.0 ) } ) ) {
+    GTEST_SKIP() << "broadphase is allocation-free only with NDEBUG";
+  }
+  hector_test::LogCapture log;
+  int allocating_cycles = 0;
+  int cycle = 0;
+  const auto step = [&]( double joint2_reference ) {
+    hector_test::reference( *controller_, 0 ) = 0.0;
+    hector_test::reference( *controller_, 1 ) = joint2_reference;
+    hector_test::reference( *controller_, 2 ) = 0.0;
+    const long allocations = countedUpdate();
+    allocating_cycles += cycle++ >= 50 && allocations > 0 ? 1 : 0;
+  };
+  // Fold into a self-collision until it stalls, then back off
+  while ( !controller_->pipeline_->stalled() && cycle < 500 ) { step( M_PI ); }
+  for ( int i = 0; i < 300; ++i ) { step( 0.0 ); }
+  // Fold again until it parks, then release it with a new reference
+  while ( !controller_->pipeline_->parked() && cycle < 1500 ) { step( M_PI ); }
+  for ( int i = 0; i < 300; ++i ) { step( 0.0 ); }
+  EXPECT_EQ( allocating_cycles, 0 );
+
+  // Every event path was taken
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "Padding contact:" ), 2u );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "Motion stalled" ), 2u );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_INFO, "Motion resumed" ), 1u );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "parking" ), 1u );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_INFO, "New reference" ), 1u );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_INFO, "Padding contact cleared" ), 2u );
 }
 
 INSTANTIATE_TEST_SUITE_P( DebugAndBroadphase, SafetyPositionControllerAllocationTest,

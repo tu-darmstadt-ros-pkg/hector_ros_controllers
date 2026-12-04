@@ -489,13 +489,14 @@ SafetyPositionController::update_and_write_commands( const rclcpp::Time &time,
     }
   }
 
-  // Events are published only once the snapshot has caught up with this cycle, otherwise
-  // the message still reports the previous cycle's stall/park state.
+  // Flagged only once the snapshot has caught up with this cycle, otherwise the event
+  // status could still report the previous cycle's stall/park state.
   diagnostics_->updateSnapshot( pipeline_.get(), collision_observer_->lastMinDistance(),
                                 collision_observer_->lastSafetyZonePairs().size(),
                                 last_manipulability_ );
   if ( status_event ) {
-    publish_status();
+    // Publishing allocates, so the event timer publishes it
+    status_event_pending_.store( true );
   }
   return controller_interface::return_type::OK;
 }
@@ -836,7 +837,13 @@ void SafetyPositionController::log_parameters() const
                params_.reference_leash_time, params_.tracking_leash );
 }
 
-void SafetyPositionController::publish_events() { diagnostics_->logEvents(); }
+void SafetyPositionController::publish_events()
+{
+  diagnostics_->logEvents();
+  if ( status_event_pending_.exchange( false ) ) {
+    publish_status();
+  }
+}
 
 void SafetyPositionController::publish_status()
 {
