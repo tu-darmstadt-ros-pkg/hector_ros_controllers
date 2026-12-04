@@ -20,6 +20,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
+#include "log_capture.hpp"
 #include "safety_position_controller/collision_checker.hpp"
 
 #include <coal/shape/geometric_shapes.h>
@@ -1018,6 +1019,31 @@ TEST_F( CollisionCheckerTest, MaxSafetyZonePairsCapsAndSortsByDistance )
   EXPECT_EQ( capped.safety_zone_pairs[0].pair_index, uncapped.safety_zone_pairs[0].pair_index );
   EXPECT_EQ( capped.safety_zone_pairs[1].pair_index, uncapped.safety_zone_pairs[1].pair_index );
   EXPECT_NEAR( capped.min_distance, uncapped.min_distance, 1e-12 );
+}
+
+TEST_F( CollisionCheckerTest, PairBudgetWarnsOnlyWhenCrossed )
+{
+  // A folded pose keeps more pairs in the zone than the budget on every check
+  auto checker = makeChecker();
+  checker->setMaxSafetyZonePairs( 2 );
+  const auto q_a = toQ( *checker, { { "joint1", 0.3 }, { "joint2", 0.7 }, { "joint3", -0.4 } } );
+  const auto q_b = toQ( *checker, { { "joint1", 0.4 }, { "joint2", 0.6 }, { "joint3", -0.3 } } );
+  const hector_test::LogCapture log;
+  const auto over_budget_warnings = [&log]() {
+    return log.count( RCUTILS_LOG_SEVERITY_WARN, "pairs in safety zone" );
+  };
+
+  checker->setSafetyZoneThreshold( 10.0 );
+  ASSERT_EQ( checker->checkCollisionQ( q_a ).safety_zone_pairs.size(), 2u );
+  EXPECT_EQ( over_budget_warnings(), 1u );
+  checker->checkCollisionQ( q_b );
+  EXPECT_EQ( over_budget_warnings(), 1u ) << "staying over the budget is not news";
+
+  checker->setSafetyZoneThreshold( 1e-3 );
+  checker->checkCollisionQ( q_a );
+  checker->setSafetyZoneThreshold( 10.0 );
+  checker->checkCollisionQ( q_a );
+  EXPECT_EQ( over_budget_warnings(), 2u ) << "crossing the budget again warns again";
 }
 
 TEST_F( CollisionCheckerTest, FilterKeepsExactlyTheInfluenceablePairs )

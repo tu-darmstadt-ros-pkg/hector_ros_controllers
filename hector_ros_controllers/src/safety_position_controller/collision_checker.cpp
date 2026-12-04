@@ -430,6 +430,7 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
                                        : std::numeric_limits<std::size_t>::max();
 
   // Compute per-pair distance gradients (lazy: only if pairs actually exist in safety zone)
+  bool over_budget = false;
   if ( has_safety_zone_pairs ) {
     // Sort by distance ascending; cap to the closest max_safety_zone_pairs_ (0 = unlimited)
     // so downstream constraint building and gradient computation stay bounded.
@@ -477,9 +478,17 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
                    return geom_data_.distanceResults[a].min_distance <
                           geom_data_.distanceResults[b].min_distance;
                  } );
-      RCLCPP_WARN_THROTTLE( node_->get_logger(), *node_->get_clock(), 10000,
-                            "%zu pairs in safety zone (%zu distinct link pairs), keeping %zu.",
-                            safety_zone_indices.size(), num_link_pairs, primaries.size() );
+      // A folded pose stays over the budget for good, so only the crossing is news
+      if ( !over_pair_budget_ ) {
+        RCLCPP_WARN( node_->get_logger(),
+                     "%zu pairs in safety zone (%zu distinct link pairs), keeping %zu.",
+                     safety_zone_indices.size(), num_link_pairs, primaries.size() );
+      } else {
+        RCLCPP_DEBUG_THROTTLE( node_->get_logger(), *node_->get_clock(), 10000,
+                               "%zu pairs in safety zone (%zu distinct link pairs), keeping %zu.",
+                               safety_zone_indices.size(), num_link_pairs, primaries.size() );
+      }
+      over_budget = true;
 
       // Dropped pairs are always farther than every kept pair; one inside the
       // braking-critical band means the budget is genuinely too small — make it loud.
@@ -506,6 +515,7 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
 
     pinocchio::computeJointJacobians( model_, data_ );
   }
+  over_pair_budget_ = over_budget;
 
   resizeSafetyZonePairs( safety_zone_indices.size() );
   for ( std::size_t i = 0; i < safety_zone_indices.size(); ++i ) {
