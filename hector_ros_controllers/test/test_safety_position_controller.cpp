@@ -792,8 +792,11 @@ TEST_F( SafetyPositionControllerTest, DebugJointStatesArePublishedOffTheControlT
   ASSERT_EQ( in_msg.position.size(), controlled_joints_.size() );
   EXPECT_EQ( in_msg.position[0], 1.0 );
   EXPECT_EQ( out_msg.name, controlled_joints_ );
-  EXPECT_EQ( out_msg.position, std::vector<double>( hw_cmd_values_.begin(), hw_cmd_values_.end() ) )
-      << "the commands written in the last cycle";
+  std::vector<double> written;
+  for ( std::size_t i = 0; i < hw_cmd_values_.size(); ++i ) {
+    written.push_back( hw_cmd_values_[i] );
+  }
+  EXPECT_EQ( out_msg.position, written ) << "the commands written in the last cycle";
 }
 
 TEST_F( SafetyPositionControllerTest, ReactivationDoesNotRepublishThePreviousCapture )
