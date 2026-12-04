@@ -245,7 +245,7 @@ private:
   double collision_cache_epsilon_{ 1e-6 };
   double safety_zone_threshold_{ 0.0 };    ///< 0 = no gradient computation
   std::size_t max_safety_zone_pairs_{ 0 }; ///< cap on returned pairs; 0 = unlimited
-  bool over_pair_budget_{ false };         ///< the last check had to drop safety-zone pairs
+  bool over_pair_budget_{ false };         ///< dropping pairs, until the zone holds half the budget
 
   std::unordered_map<std::string, pinocchio::JointIndex> name_to_id_;
 

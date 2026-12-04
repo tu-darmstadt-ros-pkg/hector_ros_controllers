@@ -1047,6 +1047,30 @@ TEST_F( CollisionCheckerTest, PairBudgetWarnsOnlyWhenCrossed )
   EXPECT_EQ( over_budget_warnings(), 2u ) << "crossing the budget again warns again";
 }
 
+TEST_F( CollisionCheckerTest, PairBudgetFlickerWarnsOnce )
+{
+  // Pairs at the zone edge move the count across the budget every other cycle
+  auto checker = makeChecker();
+  const auto q = toQ( *checker, { { "joint1", 0.3 }, { "joint2", 0.7 }, { "joint3", -0.4 } } );
+  checker->setSafetyZoneThreshold( 10.0 );
+  const auto &pairs = checker->checkCollisionQ( q ).safety_zone_pairs;
+  ASSERT_GT( pairs.size(), 3u );
+  ASSERT_LT( pairs[1].distance, pairs[2].distance );
+  ASSERT_LT( pairs[2].distance, pairs[3].distance );
+  const double at_budget = 0.5 * ( pairs[1].distance + pairs[2].distance );
+  const double over_budget = 0.5 * ( pairs[2].distance + pairs[3].distance );
+  checker->setMaxSafetyZonePairs( 2 );
+  const hector_test::LogCapture log;
+
+  for ( int i = 0; i < 3; ++i ) {
+    checker->setSafetyZoneThreshold( over_budget );
+    checker->checkCollisionQ( q );
+    checker->setSafetyZoneThreshold( at_budget );
+    ASSERT_EQ( checker->checkCollisionQ( q ).safety_zone_pairs.size(), 2u );
+  }
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "pairs in safety zone" ), 1u );
+}
+
 TEST_F( CollisionCheckerTest, ContactEdgeNeedsTheReleaseMarginToEnd )
 {
   // The QP holds the arm right at the padding, where the distance flickers across it

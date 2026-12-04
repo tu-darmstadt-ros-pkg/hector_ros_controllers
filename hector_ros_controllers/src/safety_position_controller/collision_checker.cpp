@@ -429,8 +429,9 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
                                        ? min_distance_pair
                                        : std::numeric_limits<std::size_t>::max();
 
+  // Over the budget ends only at half of it, so a count flickering around it warns once
+  bool over_budget = over_pair_budget_ && safety_zone_indices.size() > max_safety_zone_pairs_ / 2;
   // Compute per-pair distance gradients (lazy: only if pairs actually exist in safety zone)
-  bool over_budget = false;
   if ( has_safety_zone_pairs ) {
     // Sort by distance ascending; cap to the closest max_safety_zone_pairs_ (0 = unlimited)
     // so downstream constraint building and gradient computation stay bounded.
