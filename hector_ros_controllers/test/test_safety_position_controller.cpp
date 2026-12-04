@@ -727,7 +727,9 @@ TEST_F( SafetyPositionControllerTest, QpDebugIsPublishedOffTheControlThread )
       controller_->get_node(), node_name + "/qp_debug" );
   ASSERT_TRUE( qp_debug_mock );
 
-  controller_->reference_interfaces_ = { 1.0, 0.0, 0.0 };
+  hector_test::reference( *controller_, 0 ) = 1.0;
+  hector_test::reference( *controller_, 1 ) = 0.0;
+  hector_test::reference( *controller_, 2 ) = 0.0;
   EXPECT_CALL( *qp_debug_mock, publish( ::testing::_ ) ).Times( 0 );
   for ( int i = 0; i < 5; ++i ) {
     ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
@@ -748,7 +750,7 @@ TEST_F( SafetyPositionControllerTest, QpDebugIsPublishedOffTheControlThread )
     EXPECT_EQ( msg.v_cmd[i], pipeline.velocity()[idx] ) << "the last cycle, not an earlier one";
     EXPECT_EQ( msg.q_cmd[i], pipeline.commandedPositions()[idx] );
     EXPECT_EQ( msg.v_des[i], pipeline.qpInput().v_des[idx] );
-    EXPECT_EQ( msg.q_ref[i], controller_->reference_interfaces_[i] );
+    EXPECT_EQ( msg.q_ref[i], controller_->reference_values_[i] );
   }
   EXPECT_GT( msg.v_cmd[0], 0.0 ) << "joint1 was moving toward its reference";
   EXPECT_EQ( msg.solved, pipeline.lastResult().solved );
@@ -770,7 +772,7 @@ TEST_F( SafetyPositionControllerTest, DebugJointStatesArePublishedOffTheControlT
       controller_->get_node(), node_name + "/debug_out_joint_states" );
   ASSERT_TRUE( in_mock && out_mock );
 
-  controller_->reference_interfaces_[0] = 1.0;
+  hector_test::reference( *controller_, 0 ) = 1.0;
   EXPECT_CALL( *in_mock, publish( ::testing::_ ) ).Times( 0 );
   EXPECT_CALL( *out_mock, publish( ::testing::_ ) ).Times( 0 );
   for ( int i = 0; i < 3; ++i ) {
@@ -821,7 +823,9 @@ TEST_F( SafetyPositionControllerTest, ReactivationDoesNotRepublishThePreviousCap
       node, node_name + "/debug_collision_geometry" );
   ASSERT_TRUE( qp_debug_mock && in_mock && marker_mock );
 
-  controller_->reference_interfaces_ = { 0.3, 0.2, 0.1 };
+  hector_test::reference( *controller_, 0 ) = 0.3;
+  hector_test::reference( *controller_, 1 ) = 0.2;
+  hector_test::reference( *controller_, 2 ) = 0.1;
   for ( int i = 0; i < 5; ++i ) {
     ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
     followCommands();
@@ -1183,7 +1187,9 @@ TEST_F( SafetyPositionControllerTest, StateReadWatchdogCountsMeasuredTime )
   findMocks();
   EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
   activateController();
-  controller_->reference_interfaces_ = { 1.0, 0.0, 0.0 };
+  hector_test::reference( *controller_, 0 ) = 1.0;
+  hector_test::reference( *controller_, 1 ) = 0.0;
+  hector_test::reference( *controller_, 2 ) = 0.0;
   for ( int i = 0; i < 5; ++i ) {
     ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
     followCommands();
@@ -2481,8 +2487,9 @@ TEST_P( SafetyPositionControllerAllocationTest, SteadyStateUpdateDoesNotAllocate
   int allocating_cycles = 0;
   for ( int i = 0; i < 600; ++i ) {
     const double t = 0.02 * i;
-    controller_->reference_interfaces_ = { 0.8 * std::sin( t ), 0.8 * std::cos( 0.7 * t ),
-                                           0.5 * std::sin( 1.3 * t ) };
+    hector_test::reference( *controller_, 0 ) = 0.8 * std::sin( t );
+    hector_test::reference( *controller_, 1 ) = 0.8 * std::cos( 0.7 * t );
+    hector_test::reference( *controller_, 2 ) = 0.5 * std::sin( 1.3 * t );
     allocation_counter::count = 0;
     allocation_counter::counting = i >= 50;
     const auto result = callUpdate();
