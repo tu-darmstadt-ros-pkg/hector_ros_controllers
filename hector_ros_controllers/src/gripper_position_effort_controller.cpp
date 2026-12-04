@@ -626,7 +626,8 @@ void GripperPositionEffortController::check_for_success( const rclcpp::Time &tim
     result.effort = current_effort;
     result.reached_goal = true;
     result.stalled = false;
-    active_goal->setSucceeded();
+    // realtime_tools before 5.6 sends no result unless it is passed
+    active_goal->setSucceeded( active_goal->preallocated_result_ );
     clear_active_goal();
     return;
   }
@@ -643,9 +644,9 @@ void GripperPositionEffortController::check_for_success( const rclcpp::Time &tim
     result.reached_goal = false;
     result.stalled = true;
     if ( params_.allow_stalling ) {
-      active_goal->setSucceeded();
+      active_goal->setSucceeded( active_goal->preallocated_result_ );
     } else {
-      active_goal->setAborted();
+      active_goal->setAborted( active_goal->preallocated_result_ );
     }
     clear_active_goal();
   }
