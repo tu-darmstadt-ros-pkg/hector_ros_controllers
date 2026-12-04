@@ -680,8 +680,7 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
       !bypass_active && params_.check_self_collisions && collision_checker_ != nullptr;
 
   bool status_event = false;
-  if ( pipeline_->prepare( reference_values_, current_positions_, bypass_active,
-                           period.seconds() ) ) {
+  if ( pipeline_->prepare( reference_values_, current_positions_, bypass_active, period.seconds() ) ) {
     RCLCPP_INFO( get_node()->get_logger(), "New reference received — resuming from parked state." );
     status_event = true;
   }
