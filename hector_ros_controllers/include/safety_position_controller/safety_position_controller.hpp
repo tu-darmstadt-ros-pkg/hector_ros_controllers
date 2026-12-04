@@ -173,6 +173,9 @@ private:
   /// Publish ~/status via diagnostics with the current controller flags.
   void publish_status();
 
+  /// Log the safety events the control thread recorded. Non-realtime.
+  void publish_events();
+
   /**
    * @brief Build the SafetyPipeline (QP limiter + per-joint limits) from parameters.
    * Called from on_activate.
@@ -183,7 +186,7 @@ private:
   /**
    * @brief Safety pipeline cycle: prepare (desired velocity, boxes, park), collision
    * observation at the commanded configuration, step (solve, integrate, stall/park),
-   * write. Translates pipeline/observer events into logs.
+   * write. Records pipeline/observer events for the event log.
    * @return true if an event occurred that the caller should publish a status for
    */
   bool run_safety_pipeline( const rclcpp::Time &time, const rclcpp::Duration &period );
@@ -295,6 +298,7 @@ private:
 
   // Periodic status timer
   rclcpp::TimerBase::SharedPtr status_timer_;
+  rclcpp::TimerBase::SharedPtr event_timer_; ///< publishes the safety events off the control thread
 
   static constexpr int throttle_logging_msg = 10000; ///< ms; throttle for WARN/ERROR logs
 };

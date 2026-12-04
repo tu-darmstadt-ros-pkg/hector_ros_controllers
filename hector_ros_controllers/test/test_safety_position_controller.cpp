@@ -2401,6 +2401,40 @@ TEST_F( SafetyPositionControllerCollisionTest, LeavingThePaddingPublishesTheStat
              kPadding + safety_position_controller::CollisionObserver::kContactReleaseMargin );
 }
 
+TEST_F( SafetyPositionControllerCollisionTest, SafetyEventsAreLoggedOffTheControlThread )
+{
+  // Logging allocates and can block, so the update only records the events
+  initWithCollisions( {}, "test_robot_collision.urdf",
+                      { rclcpp::Parameter( "collision_padding", 0.01 ),
+                        rclcpp::Parameter( "stall_park_timeout", 2.0 ) } );
+  configureWithSrdf();
+  setupHardwareInterfaces();
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  hw_state_values_.fill( 0.0 );
+  hector_test::reference( *controller_, 0 ) = 0.0;
+  hector_test::reference( *controller_, 1 ) = M_PI; // folds into a self-collision
+  hector_test::reference( *controller_, 2 ) = 0.0;
+  hector_test::LogCapture log;
+  for ( int cycle = 0; cycle < 600 && !controller_->pipeline_->parked(); ++cycle ) {
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+    for ( size_t j = 0; j < 3; ++j ) { setStateValue( controlled_joints_[j], hw_cmd_values_[j] ); }
+  }
+  ASSERT_TRUE( controller_->pipeline_->parked() ) << "did not park within 600 cycles";
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN ), 0u ) << log.text( RCUTILS_LOG_SEVERITY_WARN );
+
+  controller_->diagnostics_->logEvents();
+  const std::string warnings = log.text( RCUTILS_LOG_SEVERITY_WARN );
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "Padding contact: '" ), 1u ) << warnings;
+  // Stall and park take one line each, naming the blocked joint and pair
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "Motion stalled" ), 1u ) << warnings;
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "parking" ), 1u ) << warnings;
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN, "joint2[+] blocked by '" ), 2u ) << warnings;
+  EXPECT_EQ( log.count( RCUTILS_LOG_SEVERITY_WARN ), 3u ) << warnings;
+}
+
 TEST_F( SafetyPositionControllerCollisionTest, QpModeJointDeviationBoxWiring )
 {
   // The per-joint deviation box must be centered on the LEASHED reference and widened

@@ -331,81 +331,135 @@ SafetyDiagnostics::buildJointState( JointStateChannel &channel )
   return msg;
 }
 
-std::string SafetyDiagnostics::formatBlockedDirections( const SafetyPipeline &pipeline ) const
+void SafetyDiagnostics::recordEvent( const Event &event )
 {
-  // For each joint the reference wants to move but that is not moving, name the
-  // constraint that most strongly opposes the desired direction (normal component
-  // against the motion). Gives an immediate answer to "why is joint X stuck".
-  std::ostringstream oss;
-  const SafetyQpInput &qp_input = pipeline.qpInput();
-  const auto &pair_indices = pipeline.constraintPairIndices();
-  const double thr = params_.qp_stall_velocity_threshold;
-  for ( size_t i = 0; i < params_.joints.size(); ++i ) {
-    const auto idx = static_cast<Eigen::Index>( i );
-    const double v_des = qp_input.v_des[idx];
-    if ( std::abs( v_des ) <= thr || std::abs( pipeline.velocity()[idx] ) > thr ) {
-      continue;
-    }
-    const double dir = v_des > 0.0 ? 1.0 : -1.0;
-    // Most opposing constraint: largest -(normal_i * dir)
-    double worst_opposition = 0.0;
-    const auto num_constraints = static_cast<size_t>( qp_input.collisions.size() );
-    size_t worst_k = num_constraints;
-    for ( size_t k = 0; k < num_constraints; ++k ) {
-      const double opposition =
-          -qp_input.collisions.normal( static_cast<Eigen::Index>( k ) )[idx] * dir;
-      if ( opposition > worst_opposition ) {
-        worst_opposition = opposition;
-        worst_k = k;
-      }
-    }
-    oss << " " << params_.joints[i] << "[" << ( dir > 0.0 ? "+" : "-" ) << "]: ";
-    if ( worst_k < num_constraints && worst_k < pair_indices.size() && checker_ ) {
-      const auto [name_a, name_b] = checker_->getPairNames( pair_indices[worst_k] );
-      oss << "blocked by '" << name_a << "<->" << name_b << "' (d=" << std::fixed
-          << std::setprecision( 4 )
-          << qp_input.collisions.distance( static_cast<Eigen::Index>( worst_k ) )
-          << " m, g_i=" << std::setprecision( 3 ) << -worst_opposition * dir << ");";
-    } else {
-      oss << "no opposing collision constraint (velocity/position bounds?);";
-    }
+  if ( !events_.push( event ) ) {
+    dropped_events_.fetch_add( 1, std::memory_order_relaxed );
   }
-  const std::string s = oss.str();
-  return s.empty() ? std::string( " No blocked joints identified." )
-                   : std::string( " Blocked directions:" ) + s;
 }
 
-std::string SafetyDiagnostics::formatCollisionPairs( const std::vector<CollisionResult::PairInfo> &pairs,
-                                                     const double max_distance,
-                                                     const std::size_t fallback_pair_index ) const
+std::optional<SafetyDiagnostics::BlockedJoint>
+SafetyDiagnostics::blockedJoint( const SafetyPipeline &pipeline, const std::size_t joint ) const
 {
-  if ( !checker_ )
-    return "unknown";
-
-  std::ostringstream oss;
-  bool first = true;
-  for ( const auto &pi : pairs ) {
-    if ( pi.distance > max_distance )
-      continue;
-    const auto [name_a, name_b] = checker_->getPairNames( pi.pair_index );
-    if ( name_a.empty() || name_b.empty() )
-      continue;
-    if ( !first )
-      oss << ", ";
-    oss << "'" << name_a << "' <-> '" << name_b << "': " << std::fixed << std::setprecision( 4 )
-        << pi.distance << " m";
-    first = false;
+  const SafetyQpInput &qp_input = pipeline.qpInput();
+  const auto idx = static_cast<Eigen::Index>( joint );
+  const double v_des = qp_input.v_des[idx];
+  const double thr = params_.qp_stall_velocity_threshold;
+  if ( std::abs( v_des ) <= thr || std::abs( pipeline.velocity()[idx] ) > thr ) {
+    return std::nullopt;
   }
-  if ( !first )
-    return oss.str();
+  BlockedJoint blocked{ .joint = joint, .direction = v_des > 0.0 ? 1 : -1 };
+  // The constraint whose normal opposes the desired direction most answers "why is it stuck"
+  const auto &pair_indices = pipeline.constraintPairIndices();
+  const auto num_constraints =
+      std::min( static_cast<std::size_t>( qp_input.collisions.size() ), pair_indices.size() );
+  double worst_opposition = 0.0;
+  for ( std::size_t k = 0; k < num_constraints; ++k ) {
+    const auto kk = static_cast<Eigen::Index>( k );
+    const double opposition = -qp_input.collisions.normal( kk )[idx] * blocked.direction;
+    if ( opposition > worst_opposition ) {
+      worst_opposition = opposition;
+      blocked.pair_index = pair_indices[k];
+      blocked.pair_distance = qp_input.collisions.distance( kk );
+      blocked.gradient = -opposition * blocked.direction;
+    }
+  }
+  return blocked;
+}
 
-  // Fallback: no pair below max_distance — name the closest pair instead.
-  const auto [name_a, name_b] = checker_->getPairNames( fallback_pair_index );
-  if ( name_a.empty() || name_b.empty() )
-    return "unknown";
-  std::ostringstream fallback;
-  fallback << "'" << name_a << "' <-> '" << name_b << "'";
-  return fallback.str();
+void SafetyDiagnostics::recordStall( const Event::Type type, const SafetyPipeline &pipeline,
+                                     const double min_distance )
+{
+  Event event{ .type = type, .min_distance = min_distance, .stall_time = pipeline.stallTime() };
+  for ( std::size_t i = 0; i < params_.joints.size(); ++i ) {
+    const auto blocked = blockedJoint( pipeline, i );
+    if ( blocked && ( event.blocked.joint == kNone ||
+                      std::abs( blocked->gradient ) > std::abs( event.blocked.gradient ) ) ) {
+      event.blocked = *blocked;
+    }
+  }
+  recordEvent( event );
+  for ( std::size_t i = 0; i < params_.joints.size(); ++i ) {
+    if ( const auto blocked = blockedJoint( pipeline, i ) ) {
+      recordEvent( { .type = Event::Type::BlockedDirection, .blocked = *blocked } );
+    }
+  }
+}
+
+void SafetyDiagnostics::logEvents()
+{
+  const std::lock_guard<std::mutex> events_lock( events_mutex_ );
+  const std::lock_guard<std::mutex> names_lock( debug_mutex_ );
+  Event event;
+  while ( events_.pop( event ) ) { logEvent( event ); }
+  if ( const auto dropped = dropped_events_.exchange( 0, std::memory_order_relaxed ); dropped > 0 ) {
+    RCLCPP_WARN( node_->get_logger(), "%zu safety events were dropped from this log.", dropped );
+  }
+}
+
+void SafetyDiagnostics::logEvent( const Event &event ) const
+{
+  const auto logger = node_->get_logger();
+  switch ( event.type ) {
+  case Event::Type::ContactStarted: {
+    const std::string more =
+        event.num_pairs > 1 ? " (" + std::to_string( event.num_pairs ) + " pairs in the padding)"
+                            : "";
+    if ( event.min_distance < 0.0 ) {
+      RCLCPP_WARN( logger, "Collision: '%s' penetrates by %.4f m%s. QP pushing out.",
+                   pairName( event.pair_index ).c_str(), -event.min_distance, more.c_str() );
+    } else {
+      RCLCPP_WARN( logger, "Padding contact: '%s' at %.4f m%s. QP holding.",
+                   pairName( event.pair_index ).c_str(), event.min_distance, more.c_str() );
+    }
+    break;
+  }
+  case Event::Type::ContactEnded:
+    RCLCPP_INFO( logger, "Padding contact cleared (min_dist=%.4f m).", event.min_distance );
+    break;
+  case Event::Type::Stalled:
+    RCLCPP_WARN( logger, "Motion stalled for %.1f s (min_dist=%.4f m): %s. Upstream should replan.",
+                 event.stall_time, event.min_distance, describe( event.blocked ).c_str() );
+    break;
+  case Event::Type::Parked:
+    RCLCPP_WARN( logger,
+                 "Stalled for %.1f s, parking: %s. The limb holds position until a new command "
+                 "arrives, even if the blockage clears.",
+                 event.stall_time, describe( event.blocked ).c_str() );
+    break;
+  case Event::Type::StallResumed:
+    RCLCPP_INFO( logger, "Motion resumed after stall." );
+    break;
+  case Event::Type::NewReference:
+    RCLCPP_INFO( logger, "New reference received, resuming from parked state." );
+    break;
+  case Event::Type::BlockedDirection:
+    RCLCPP_DEBUG( logger, "Blocked direction: %s.", describe( event.blocked ).c_str() );
+    break;
+  }
+}
+
+std::string SafetyDiagnostics::describe( const BlockedJoint &blocked ) const
+{
+  if ( blocked.joint >= debug_joint_names_.size() ) {
+    return "no blocked joint identified";
+  }
+  std::ostringstream oss;
+  oss << debug_joint_names_[blocked.joint] << "[" << ( blocked.direction > 0 ? "+" : "-" ) << "] ";
+  if ( blocked.pair_index == kNone ) {
+    oss << "has no opposing collision constraint (velocity or position bounds?)";
+  } else {
+    oss << "blocked by '" << pairName( blocked.pair_index ) << "' (d=" << std::fixed
+        << std::setprecision( 4 ) << blocked.pair_distance << " m, g_i=" << std::setprecision( 3 )
+        << blocked.gradient << ")";
+  }
+  return oss.str();
+}
+
+const std::string &SafetyDiagnostics::pairName( const std::size_t pair_index ) const
+{
+  static const std::string kUnknown = "unknown";
+  return pair_index < pair_names_.size() ? pair_names_[pair_index] : kUnknown;
 }
 
 } // namespace safety_position_controller

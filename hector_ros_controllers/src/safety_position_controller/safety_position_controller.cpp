@@ -350,6 +350,8 @@ SafetyPositionController::on_activate( const rclcpp_lifecycle::State & )
   // Debug messages are built off the control thread, polled at the control rate in wall
   // time: with a clock faster than real time, later cycles overwrite unpublished ones.
   diagnostics_->startDebugPublishing( pipeline_->config().qp.dt, collision_visualizer_ );
+  event_timer_ = get_node()->create_wall_timer( std::chrono::milliseconds( 100 ),
+                                                [this]() { publish_events(); } );
 
   publish_status();
 
@@ -361,6 +363,8 @@ SafetyPositionController::on_deactivate( const rclcpp_lifecycle::State & )
 {
   status_timer_.reset();
   diagnostics_->stopDebugPublishing();
+  event_timer_.reset();
+  publish_events();
   // A bypass is granted for as long as someone is watching this controller run. It must
   // not outlive the controller and be inherited by whatever activates next.
   clear_bypass();
@@ -665,8 +669,9 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
       !bypass_active && params_.check_self_collisions && collision_checker_ != nullptr;
 
   bool status_event = false;
+  using Event = SafetyDiagnostics::Event;
   if ( pipeline_->prepare( reference_values_, current_positions_, bypass_active, period.seconds() ) ) {
-    RCLCPP_INFO( get_node()->get_logger(), "New reference received — resuming from parked state." );
+    diagnostics_->recordEvent( { .type = Event::Type::NewReference } );
     status_event = true;
   }
 
@@ -675,16 +680,21 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
       collision_observer_->observe( collision_checks_active, all_positions_, all_state_valid_,
                                     pipeline_->commandedPositions(), params_.collision_safety_zone );
   if ( snapshot.collision_started ) {
-    const std::string pairs_str = diagnostics_->formatCollisionPairs(
-        collision_observer_->lastSafetyZonePairs(), params_.collision_padding,
-        collision_observer_->lastMinDistancePairIndex() );
-    RCLCPP_WARN( get_node()->get_logger(),
-                 "Collision detected (min_dist=%.4f m). Pairs in collision: %s. "
-                 "QP holding/pushing out.",
-                 collision_observer_->lastMinDistance(), pairs_str.c_str() );
+    const auto &pairs = collision_observer_->lastSafetyZonePairs();
+    const auto num_pairs = std::count_if( pairs.begin(), pairs.end(), [this]( const auto &pair ) {
+      return pair.distance <= params_.collision_padding;
+    } );
+    diagnostics_->recordEvent( { .type = Event::Type::ContactStarted,
+                                 .min_distance = collision_observer_->lastMinDistance(),
+                                 .pair_index = collision_observer_->lastMinDistancePairIndex(),
+                                 .num_pairs = static_cast<std::size_t>( num_pairs ) } );
     status_event = true;
   }
-  status_event |= snapshot.collision_ended;
+  if ( snapshot.collision_ended ) {
+    diagnostics_->recordEvent( { .type = Event::Type::ContactEnded,
+                                 .min_distance = collision_observer_->lastMinDistance() } );
+    status_event = true;
+  }
   if ( snapshot.observation.checks_active && !snapshot.observation.state_valid ) {
     // The collision state is as unobservable as a failed controlled-joint read: feed
     // the same watchdog so a dead encoder on an uncontrolled joint also parks on
@@ -710,24 +720,17 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
   // ---- Solve, integrate, stall/park ----
   const auto events = pipeline_->step( snapshot.observation );
   if ( events.stall.stalled ) {
-    const std::string blocked_str = diagnostics_->formatBlockedDirections( *pipeline_ );
-    RCLCPP_WARN( get_node()->get_logger(),
-                 "Motion stalled for %.1f s: no feasible direction toward the reference "
-                 "(min_dist=%.4f m).%s Upstream should replan.",
-                 pipeline_->stallTime(), collision_observer_->lastMinDistance(),
-                 blocked_str.c_str() );
+    diagnostics_->recordStall( Event::Type::Stalled, *pipeline_,
+                               collision_observer_->lastMinDistance() );
     status_event = true;
   }
   if ( events.stall.parked ) {
-    RCLCPP_WARN( get_node()->get_logger(),
-                 "Stalled for %.1f s — parking: the current reference is abandoned and the "
-                 "limb will hold position (even if the blockage clears) until a new command "
-                 "arrives.",
-                 pipeline_->stallTime() );
+    diagnostics_->recordStall( Event::Type::Parked, *pipeline_,
+                               collision_observer_->lastMinDistance() );
     status_event = true;
   }
   if ( events.stall.resumed ) {
-    RCLCPP_INFO( get_node()->get_logger(), "Motion resumed after stall." );
+    diagnostics_->recordEvent( { .type = Event::Type::StallResumed } );
     status_event = true;
   }
 
@@ -832,6 +835,8 @@ void SafetyPositionController::log_parameters() const
                params_.deceleration_scale, params_.qp_contact_crawl_speed,
                params_.reference_leash_time, params_.tracking_leash );
 }
+
+void SafetyPositionController::publish_events() { diagnostics_->logEvents(); }
 
 void SafetyPositionController::publish_status()
 {

@@ -11,6 +11,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <realtime_tools/lock_free_queue.hpp>
 #include <realtime_tools/realtime_thread_safe_box.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 
@@ -33,15 +34,46 @@ namespace safety_position_controller
  *
  * Owns the latched ~/status publisher (with a realtime snapshot buffer), the ~/qp_debug
  * introspection publisher, the debug joint-state publishers and their dynamically
- * reconfigurable parameter callbacks, plus the human-readable formatters used in
- * warnings. Pure consumer of pipeline/checker state — never mutates control state.
+ * reconfigurable parameter callbacks, plus the log of safety events. Pure consumer of
+ * pipeline/checker state — never mutates control state.
  *
  * Debug output is captured on the control thread (capture*()) and built and published
  * by publishDebug() on a timer that runs only while some debug output is enabled.
+ * Events are recorded on the control thread (record*()) and logged by logEvents().
  */
 class SafetyDiagnostics
 {
 public:
+  static constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+
+  /// A joint the reference drives that does not move, and what opposes it most.
+  struct BlockedJoint {
+    std::size_t joint{ kNone };      ///< kNone when no joint was identified
+    int direction{ 0 };              ///< sign of the desired motion
+    std::size_t pair_index{ kNone }; ///< most opposing collision pair, kNone for bounds
+    double pair_distance{ 0.0 };     ///< [m]
+    double gradient{ 0.0 };          ///< the pair's distance gradient along the joint
+  };
+
+  /// A safety event of one control cycle, fixed-size so recording it does not allocate.
+  struct Event {
+    enum class Type : uint8_t {
+      ContactStarted,
+      ContactEnded,
+      Stalled,
+      Parked,
+      StallResumed,
+      NewReference,
+      BlockedDirection
+    };
+    Type type{ Type::NewReference };
+    double min_distance{ 0.0 };      ///< [m]
+    double stall_time{ 0.0 };        ///< [s]
+    std::size_t pair_index{ kNone }; ///< closest pair of a contact
+    std::size_t num_pairs{ 0 };      ///< pairs within the padding at contact start
+    BlockedJoint blocked;            ///< stall, park and blocked direction
+  };
+
   /// Controller-owned flags read at publish time (they live in atomics on the controller).
   struct StatusFlags {
     bool bypass_active{ false };
@@ -88,16 +120,15 @@ public:
   void startDebugPublishing( double period, std::shared_ptr<CollisionVisualizer> visualizer );
   void stopDebugPublishing();
 
-  /// Human-readable per-joint blocked-direction analysis (used in the stall warning).
-  std::string formatBlockedDirections( const SafetyPipeline &pipeline ) const;
+  /// Record @p event for logEvents(). Control thread, does not allocate.
+  void recordEvent( const Event &event );
 
-  /**
-   * @brief Format collision-pair info for log warnings: "'a' <-> 'b': 0.0123 m, ...".
-   * Filters @p pairs to those with distance <= max_distance; falls back to the single
-   * pair at @p fallback_pair_index (or "unknown") if the filtered list is empty.
-   */
-  std::string formatCollisionPairs( const std::vector<CollisionResult::PairInfo> &pairs,
-                                    double max_distance, std::size_t fallback_pair_index ) const;
+  /// Record a Stalled or Parked event named after the joint pushed back hardest, plus a
+  /// BlockedDirection event per blocked joint. Control thread, does not allocate.
+  void recordStall( Event::Type type, const SafetyPipeline &pipeline, double min_distance );
+
+  /// Log the recorded events. Non-realtime, callable from any thread.
+  void logEvents();
 
 private:
   /// One cycle of ~/qp_debug content, sized by configure().
@@ -128,6 +159,12 @@ private:
 
   void captureJointState( JointStateChannel &channel, const rclcpp::Time &stamp,
                           const std::vector<double> &positions );
+  /// Joint @p joint if the reference drives it but it does not move.
+  std::optional<BlockedJoint> blockedJoint( const SafetyPipeline &pipeline, std::size_t joint ) const;
+  /// Log one event. Requires debug_mutex_ for the names.
+  void logEvent( const Event &event ) const;
+  std::string describe( const BlockedJoint &blocked ) const;
+  const std::string &pairName( std::size_t pair_index ) const;
   /// Run the debug timer iff some output is enabled. Requires timer_mutex_.
   void updateDebugTimer();
   /// The message of a not yet published capture, or nothing. Require debug_mutex_.
@@ -178,6 +215,10 @@ private:
   std::mutex debug_mutex_;
   std::vector<std::string> debug_joint_names_;
   std::vector<std::string> pair_names_; ///< "a<->b" per collision pair index
+
+  realtime_tools::LockFreeSPSCQueue<Event, 64> events_;
+  std::atomic<std::size_t> dropped_events_{ 0 }; ///< events the full queue could not take
+  std::mutex events_mutex_;                      ///< logEvents() is the queue's only consumer
 
   /// Parameter callbacks, activation and the timer itself run on different threads.
   std::mutex timer_mutex_;
