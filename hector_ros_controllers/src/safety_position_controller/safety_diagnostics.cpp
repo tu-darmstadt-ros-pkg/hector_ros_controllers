@@ -373,17 +373,16 @@ void SafetyDiagnostics::recordStall( const Event::Type type, const SafetyPipelin
   Event event{ .type = type, .min_distance = min_distance, .stall_time = pipeline.stallTime() };
   for ( std::size_t i = 0; i < params_.joints.size(); ++i ) {
     const auto blocked = blockedJoint( pipeline, i );
-    if ( blocked && ( event.blocked.joint == kNone ||
-                      std::abs( blocked->gradient ) > std::abs( event.blocked.gradient ) ) ) {
+    if ( !blocked ) {
+      continue;
+    }
+    recordEvent( { .type = Event::Type::BlockedDirection, .blocked = *blocked } );
+    if ( event.blocked.joint == kNone ||
+         std::abs( blocked->gradient ) > std::abs( event.blocked.gradient ) ) {
       event.blocked = *blocked;
     }
   }
   recordEvent( event );
-  for ( std::size_t i = 0; i < params_.joints.size(); ++i ) {
-    if ( const auto blocked = blockedJoint( pipeline, i ) ) {
-      recordEvent( { .type = Event::Type::BlockedDirection, .blocked = *blocked } );
-    }
-  }
 }
 
 void SafetyDiagnostics::logEvents()
