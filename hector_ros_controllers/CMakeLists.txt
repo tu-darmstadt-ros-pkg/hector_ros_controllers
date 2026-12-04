@@ -192,6 +192,10 @@ if(BUILD_TESTING)
     gripper_position_effort_controller_parameters
     claim_only_controller_parameters)
 
+  ament_add_gmock(test_plugin_export test/test_plugin_export.cpp)
+  target_link_libraries(test_plugin_export pluginlib::pluginlib
+                        controller_interface::controller_interface)
+
   ament_add_gmock(test_collision_checker test/test_collision_checker.cpp)
   target_include_directories(
     test_collision_checker PRIVATE ${PROJECT_SOURCE_DIR}/include

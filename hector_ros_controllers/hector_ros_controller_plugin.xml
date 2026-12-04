@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<library path="libcontrollers">
+<library path="controllers">
   <class name="sync_group_velocity_to_position_controller/SyncGroupVelocityToPositionController" type="sync_group_velocity_to_position_controller::SyncGroupVelocityToPositionController" base_class_type="controller_interface::ChainableControllerInterface">
     <description>
             Converts per-joint velocity references into position commands, with trapezoidal braking,
