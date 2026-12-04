@@ -19,9 +19,11 @@ namespace safety_position_controller
  * Wraps the CollisionChecker interaction: assembles the check configuration (measured
  * positions for uncontrolled joints, commanded for controlled ones), runs the distance
  * check, caches the results and converts safety-zone pairs into pipeline candidates.
- * Tracks the not-in-collision → in-collision edge so a steady collision is reported
- * once per episode (the edge state resets silently whenever the collision state stops
- * being observed). Reports flags instead of logging.
+ * Tracks the edges of contact with the padding so a steady contact is reported once
+ * per episode. Contact starts at the padding and ends only kContactReleaseMargin
+ * beyond it (the edge state resets silently whenever the collision state stops being
+ * observed). The edges only feed events, the pipeline sees the plain in_collision.
+ * Reports flags instead of logging.
  */
 class CollisionObserver
 {
@@ -29,8 +31,12 @@ public:
   struct Snapshot {
     /// Observation for SafetyPipeline::step(); pairs point into this observer.
     SafetyPipeline::CollisionObservation observation;
-    bool collision_started{ false }; ///< edge: entered collision this cycle (warn once)
+    bool collision_started{ false }; ///< edge: reached the padding this cycle (warn once)
+    bool collision_ended{ false };   ///< edge: left the padding by the release margin
   };
+
+  /// Clearance beyond the padding [m] that ends a contact episode.
+  static constexpr double kContactReleaseMargin = 0.005;
 
   /**
    * @param checker non-owning; may be null (observations are then never active)
@@ -91,6 +97,7 @@ private:
   Eigen::VectorXd q_;                                         ///< check configuration
   std::vector<SafetyPipeline::PairCandidate> pair_candidates_;
   std::vector<double> directional_; ///< workspace for directionalInfo()
+  Eigen::VectorXd projected_;       ///< workspace for directionalInfo()
   std::vector<std::string> unmodeled_joints_;
   const std::vector<CollisionResult::PairInfo> *last_safety_zone_pairs_{ nullptr };
   double last_min_distance_{ std::numeric_limits<double>::max() };

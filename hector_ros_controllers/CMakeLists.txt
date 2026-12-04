@@ -33,7 +33,6 @@ set(THIS_PACKAGE_INCLUDE_DEPENDS
     pluginlib
     coal
     pinocchio
-    proxsuite
     rclcpp
     rclcpp_action
     rclcpp_lifecycle
@@ -69,6 +68,9 @@ generate_parameter_library(safety_position_controller_parameters
 generate_parameter_library(
   gripper_position_effort_controller_parameters
   params/gripper_position_effort_controller_parameters.yaml)
+
+generate_parameter_library(claim_only_controller_parameters
+                           params/claim_only_controller_parameters.yaml)
 # Add controllers here Define Controllers as Shared Libraries
 
 add_library(
@@ -85,7 +87,8 @@ add_library(
   src/safety_position_controller/safety_diagnostics.cpp
   src/safety_position_controller/collision_checker.cpp
   src/safety_position_controller/collision_visualizer.cpp
-  src/gripper_position_effort_controller.cpp)
+  src/gripper_position_effort_controller.cpp
+  src/claim_only_controller.cpp)
 
 target_compile_features(controllers PUBLIC cxx_std_20)
 
@@ -97,12 +100,12 @@ target_link_libraries(
   controllers
   PUBLIC coal::coal
          pinocchio::pinocchio
-         proxsuite::proxsuite
          sync_group_velocity_to_position_controller_parameters
          self_collision_avoidance_controller_parameters
          safety_forward_controller_parameters
          safety_position_controller_parameters
-         gripper_position_effort_controller_parameters)
+         gripper_position_effort_controller_parameters
+         claim_only_controller_parameters)
 
 target_link_libraries(controllers PUBLIC ad_kinematics::ad_kinematics)
 
@@ -140,6 +143,7 @@ install(
           safety_forward_controller_parameters
           safety_position_controller_parameters
           gripper_position_effort_controller_parameters
+          claim_only_controller_parameters
   EXPORT export_hector_ros_controllers
   RUNTIME DESTINATION bin
   ARCHIVE DESTINATION lib
@@ -155,6 +159,8 @@ if(BUILD_TESTING)
   find_package(GTest CONFIG REQUIRED COMPONENTS GTest GMock)
   find_package(rtest REQUIRED)
   find_package(ament_index_cpp REQUIRED)
+  find_package(proxsuite REQUIRED)
+  find_package(Eigen3 REQUIRED)
 
   install(DIRECTORY test/config DESTINATION share/${PROJECT_NAME}/test)
 
@@ -178,13 +184,17 @@ if(BUILD_TESTING)
     coal::coal
     fcl
     pinocchio::pinocchio
-    proxsuite::proxsuite
     ad_kinematics::ad_kinematics
     sync_group_velocity_to_position_controller_parameters
     self_collision_avoidance_controller_parameters
     safety_forward_controller_parameters
     safety_position_controller_parameters
-    gripper_position_effort_controller_parameters)
+    gripper_position_effort_controller_parameters
+    claim_only_controller_parameters)
+
+  ament_add_gmock(test_plugin_export test/test_plugin_export.cpp)
+  target_link_libraries(test_plugin_export pluginlib::pluginlib
+                        controller_interface::controller_interface)
 
   ament_add_gmock(test_collision_checker test/test_collision_checker.cpp)
   target_include_directories(
@@ -248,7 +258,7 @@ if(BUILD_TESTING)
     src/safety_position_controller/safety_qp_limiter.cpp)
   target_include_directories(test_safety_pipeline
                              PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(test_safety_pipeline proxsuite::proxsuite)
+  target_link_libraries(test_safety_pipeline Eigen3::Eigen)
   target_compile_features(test_safety_pipeline PRIVATE cxx_std_20)
 
   find_package(ament_cmake_google_benchmark REQUIRED)
@@ -258,7 +268,7 @@ if(BUILD_TESTING)
   if(TARGET benchmark_safety_qp_limiter)
     target_include_directories(benchmark_safety_qp_limiter
                                PRIVATE ${PROJECT_SOURCE_DIR}/include)
-    target_link_libraries(benchmark_safety_qp_limiter proxsuite::proxsuite)
+    target_link_libraries(benchmark_safety_qp_limiter Eigen3::Eigen)
     target_compile_features(benchmark_safety_qp_limiter PRIVATE cxx_std_20)
   endif()
 
@@ -284,6 +294,25 @@ if(BUILD_TESTING)
     ${PROJECT_NAME}::controllers_test_doubles ament_index_cpp::ament_index_cpp)
   target_compile_definitions(test_sync_group_velocity_to_position_controller
                              PRIVATE ${DEFS})
+
+  ament_add_gmock(test_self_collision_avoidance_controller
+                  test/test_self_collision_avoidance_controller.cpp)
+  target_include_directories(
+    test_self_collision_avoidance_controller
+    PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/test)
+  target_link_libraries(
+    test_self_collision_avoidance_controller
+    ${PROJECT_NAME}::controllers_test_doubles ament_index_cpp::ament_index_cpp)
+  target_compile_definitions(test_self_collision_avoidance_controller
+                             PRIVATE ${DEFS})
+
+  ament_add_gmock(test_claim_only_controller
+                  test/test_claim_only_controller.cpp)
+  target_include_directories(
+    test_claim_only_controller PRIVATE ${PROJECT_SOURCE_DIR}/include
+                                       ${PROJECT_SOURCE_DIR}/test)
+  target_link_libraries(test_claim_only_controller
+                        ${PROJECT_NAME}::controllers_test_doubles)
 
   ament_add_gmock(test_gripper_position_effort_controller
                   test/test_gripper_position_effort_controller.cpp)

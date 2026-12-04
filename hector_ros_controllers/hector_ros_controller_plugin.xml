@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<library path="libcontrollers">
+<library path="controllers">
   <class name="sync_group_velocity_to_position_controller/SyncGroupVelocityToPositionController" type="sync_group_velocity_to_position_controller::SyncGroupVelocityToPositionController" base_class_type="controller_interface::ChainableControllerInterface">
     <description>
             Converts per-joint velocity references into position commands, with trapezoidal braking,
@@ -30,6 +30,12 @@
             velocity goals via topics. Publishes is_grasped (std_msgs/Bool) at action_monitor_rate. Designed for
             Dynamixel actuators in current-based position control mode; the effort command interface can be
             disabled via the effort_command_interface parameter for position-only setups (e.g. simulation).
+        </description>
+  </class>
+  <class name="claim_only_controller/ClaimOnlyController" type="claim_only_controller::ClaimOnlyController" base_class_type="controller_interface::ControllerInterface">
+    <description>
+            Claims the configured command interfaces and writes nothing to them, for interfaces whose claim
+            is the command, such as a Dynamixel joint's torque_off.
         </description>
   </class>
 </library>

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,6 @@
 #include <safety_position_controller/joint_info.hpp>
 #include <safety_position_controller/safety_diagnostics.hpp>
 #include <safety_position_controller/safety_pipeline.hpp>
-#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/set_bool.hpp>
@@ -99,9 +99,10 @@ public:
 
   /**
    * @brief Export per-joint reference interfaces (position) for chaining.
-   * @return vector of CommandInterface referencing internal reference buffers
+   * @return the reference interfaces, which own their values
    */
-  std::vector<hardware_interface::CommandInterface> on_export_reference_interfaces() override;
+  std::vector<hardware_interface::CommandInterface::SharedPtr>
+  on_export_reference_interfaces_list() override;
 
   /**
    * @brief Fill the reference interfaces when NOT in chained mode.
@@ -114,7 +115,8 @@ public:
 
   /**
    * @brief Main step: read states → safety pipeline (QP)
-   * → (optional) set current limits → write commands.
+   * → (optional) set current limits → write commands. Events are only recorded here,
+   * publish_events() publishes them.
    * @return always OK. A handle locked by another thread (async hardware components)
    * only skips that cycle: ERROR would make the controller manager deactivate this
    * controller together with its whole chain. Configuration faults are caught in
@@ -145,9 +147,10 @@ private:
    * @brief Write per-joint position commands (non-finite entries are skipped).
    * A handle locked by another thread is logged and left unwritten: the hardware then
    * keeps the previous command.
+   * @param time time of this control cycle, for the debug echo
    * @param commands commanded positions (size == params_.joints.size())
    */
-  void write_position_commands( const std::vector<double> &commands );
+  void write_position_commands( const rclcpp::Time &time, const std::vector<double> &commands );
 
   /// Write current-limit commands (stiff/compliant) if the interfaces were claimed.
   void write_current_limits();
@@ -165,8 +168,15 @@ private:
    */
   bool wait_for_srdf();
 
+  /// Log the configuration. From on_configure only, activation runs on every mode switch.
+  void log_parameters() const;
+
   /// Publish ~/status via diagnostics with the current controller flags.
   void publish_status();
+
+  /// Log the safety events the control thread recorded and publish the status they
+  /// call for. Non-realtime.
+  void publish_events();
 
   /**
    * @brief Build the SafetyPipeline (QP limiter + per-joint limits) from parameters.
@@ -178,10 +188,10 @@ private:
   /**
    * @brief Safety pipeline cycle: prepare (desired velocity, boxes, park), collision
    * observation at the commanded configuration, step (solve, integrate, stall/park),
-   * write. Translates pipeline/observer events into logs.
+   * write. Records pipeline/observer events for the event log.
    * @return true if an event occurred that the caller should publish a status for
    */
-  bool run_safety_pipeline( const rclcpp::Duration &period );
+  bool run_safety_pipeline( const rclcpp::Time &time, const rclcpp::Duration &period );
 
   /// True while safety checks are bypassed.
   bool bypass_active() const
@@ -193,9 +203,6 @@ private:
 
   /// Clear the bypass if its deadline has passed. Returns true if this call ended it.
   bool expire_bypass();
-
-  /// Handle an E-stop request from the ~/safety_estop subscriber (executor thread).
-  void note_estop_request( bool active );
 
   /**
    * @brief Account for a cycle in which the safety state could not be observed (busy or
@@ -215,18 +222,6 @@ private:
   // ---- Configuration / mode ----
   std::atomic<bool> in_compliant_mode_{ false }; ///< selects compliant vs. stiff current limits
 
-  // ---- E-stop ----
-  /// Last requested E-stop state. Tracks the external safety signal and therefore
-  /// survives deactivation; the update loop acts on it directly.
-  std::atomic<bool> estop_active_{ false };
-  /// estop_active_ as of the last processed edge: the update loop's edge memory and the
-  /// engagement flag reported in ~/status.
-  std::atomic<bool> estop_engaged_{ false };
-  /// An engage was requested since the last cycle. Set on every engage message and
-  /// consumed by the update loop, so a pulse that both engages and releases between two
-  /// cycles still produces one engaged cycle instead of cancelling itself out.
-  std::atomic<bool> estop_engage_pending_{ false };
-
   // ---- Safety bypass (for folded arm positions etc.) ----
   /// The whole bypass state: the steady_clock time it lapses at, in nanoseconds, or 0
   /// when none is armed. Deliberately ONE atomic rather than a flag beside a deadline,
@@ -237,6 +232,9 @@ private:
   /// A wall timer would be worse still, being a shared_ptr across the same threads and
   /// destroyed inside the control loop.
   std::atomic<std::chrono::steady_clock::rep> safety_bypass_deadline_{ 0 };
+  /// params_.safety_bypass_timeout for the bypass service, which runs on an executor
+  /// thread while on_activate may rewrite params_.
+  std::atomic<double> safety_bypass_timeout_{ 0.0 };
   rclcpp::Service<std_srvs::srv::SetBool>::SharedPtr
       bypass_safety_checks_service_; ///< service to toggle bypass
 
@@ -250,12 +248,14 @@ private:
   // ---- Collision checking ----
   std::unique_ptr<CollisionChecker> collision_checker_;   ///< optional self-collision checker
   std::unique_ptr<CollisionObserver> collision_observer_; ///< per-cycle observation + edge state
-  std::unique_ptr<CollisionVisualizer> collision_visualizer_; ///< RViz markers; null when disabled
+  /// RViz markers; null when disabled. Shared with the debug timer, which may still be
+  /// publishing from it when an activation replaces it.
+  std::shared_ptr<CollisionVisualizer> collision_visualizer_;
   std::vector<int> joint_v_index_; ///< maps controlled joint index → pinocchio velocity-space index
-  /// SRDF XML (semantic). Written by the subscriber callback before srdf_received_ is
-  /// set, and read by on_configure only after it observes that flag — the atomic is the
-  /// handshake that makes the cross-thread string write safe.
+  /// SRDF XML (semantic). The subscriber callback may replace it while on_configure
+  /// reads it, so both hold srdf_mutex_.
   std::string srdf_;
+  std::mutex srdf_mutex_;
   std::atomic<bool> srdf_received_{ false }; ///< latched SRDF received
   double last_manipulability_{ 0.0 };        ///< latest Yoshikawa manipulability index
   int manipulability_period_{ 1 };           ///< cycles between manipulability refreshes
@@ -267,7 +267,7 @@ private:
 
   // ---- Command/state buffers (aligned with params_.joints) ----
   std::vector<double> current_positions_; ///< latest measured positions
-  std::vector<double> hold_positions_;    ///< positions to hold during E-stop
+  std::vector<double> reference_values_;  ///< references of this cycle, read once from the handles
   /// Latest measured positions of ALL joints (aligned with all_joint_names_), read once
   /// per cycle so the pipeline and the collision check see the same robot.
   std::vector<double> all_positions_;
@@ -298,11 +298,10 @@ private:
   realtime_tools::RealtimeBuffer<std::shared_ptr<CmdType>> rt_command_ptr_;
   rclcpp::Subscription<CmdType>::SharedPtr joints_command_subscriber_;
 
-  // E-stop input
-  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr estop_subscriber_;
-
   // Periodic status timer
   rclcpp::TimerBase::SharedPtr status_timer_;
+  rclcpp::TimerBase::SharedPtr event_timer_; ///< publishes the safety events off the control thread
+  std::atomic<bool> status_event_pending_{ false }; ///< an event since the last publish_events()
 
   static constexpr int throttle_logging_msg = 10000; ///< ms; throttle for WARN/ERROR logs
 };

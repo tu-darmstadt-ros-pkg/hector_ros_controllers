@@ -4,15 +4,20 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
+#include <realtime_tools/lock_free_queue.hpp>
 #include <realtime_tools/realtime_thread_safe_box.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 
 #include <safety_position_controller/collision_checker.hpp>
+#include <safety_position_controller/collision_visualizer.hpp>
+#include <safety_position_controller/debug_handoff.hpp>
 #include <safety_position_controller/safety_pipeline.hpp>
 
 #include <hector_ros_controllers_msgs/msg/safety_position_controller_status.hpp>
@@ -29,17 +34,50 @@ namespace safety_position_controller
  *
  * Owns the latched ~/status publisher (with a realtime snapshot buffer), the ~/qp_debug
  * introspection publisher, the debug joint-state publishers and their dynamically
- * reconfigurable parameter callbacks, plus the human-readable formatters used in
- * warnings. Pure consumer of pipeline/checker state — never mutates control state.
+ * reconfigurable parameter callbacks, plus the log of safety events. Pure consumer of
+ * pipeline/checker state — never mutates control state.
+ *
+ * Debug output is captured on the control thread (capture*()) and built and published
+ * by publishDebug() on a timer that runs only while some debug output is enabled.
+ * Events are recorded on the control thread (record*()) and logged by logEvents().
  */
 class SafetyDiagnostics
 {
 public:
+  static constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+
+  /// A joint the reference drives that does not move, and what opposes it most.
+  struct BlockedJoint {
+    std::size_t joint{ kNone };      ///< kNone when no joint was identified
+    int direction{ 0 };              ///< sign of the desired motion
+    std::size_t pair_index{ kNone }; ///< most opposing collision pair, kNone for bounds
+    double pair_distance{ 0.0 };     ///< [m]
+    double gradient{ 0.0 };          ///< the pair's distance gradient along the joint
+  };
+
+  /// A safety event of one control cycle, fixed-size so recording it does not allocate.
+  struct Event {
+    enum class Type : uint8_t {
+      ContactStarted,
+      ContactEnded,
+      Stalled,
+      Parked,
+      StallResumed,
+      NewReference,
+      BlockedDirection
+    };
+    Type type;
+    double min_distance{ 0.0 };      ///< [m]
+    double stall_time{ 0.0 };        ///< [s]
+    std::size_t pair_index{ kNone }; ///< closest pair of a contact
+    std::size_t num_pairs{ 0 };      ///< pairs within the padding at contact start
+    BlockedJoint blocked{};          ///< stall, park and blocked direction
+  };
+
   /// Controller-owned flags read at publish time (they live in atomics on the controller).
   struct StatusFlags {
     bool bypass_active{ false };
     bool compliant_mode{ false };
-    bool estop_engaged{ false };
   };
 
   /**
@@ -50,12 +88,11 @@ public:
   SafetyDiagnostics( rclcpp_lifecycle::LifecycleNode::SharedPtr node, const Params &params,
                      const CollisionChecker *checker );
 
-  /// Store the activation-resolved joint names and current limits: publishStatus() runs
-  /// on executor threads (status timer, service callbacks) and must not read the
-  /// controller's mutable Params fields, which on_activate rewrites in place. Held in a
-  /// box because on_activate can run while a service callback publishes.
+  /// Copy what publishStatus() needs out of the Params, which on_activate rewrites while
+  /// executor threads may publish, and size the debug snapshots. Call from the thread
+  /// that writes the Params, not concurrently with capture*().
   void configure( std::vector<std::string> joint_names, std::vector<double> stiff_current_limits,
-                  std::vector<double> compliant_current_limits );
+                  std::vector<double> compliant_current_limits, std::size_t max_constraints );
 
   /// Refresh the status snapshot from the control thread. The write always lands, so a
   /// publishStatus() later in the same cycle reports this cycle; blocking is bounded by
@@ -66,26 +103,74 @@ public:
   /// Publish ~/status (latched) from the latest snapshot; callable from any thread.
   void publishStatus( const StatusFlags &flags );
 
-  /// Publish per-cycle QP introspection on ~/qp_debug if enabled (dynamic parameter).
-  void maybePublishQpDebug( const SafetyPipeline &pipeline,
-                            const std::vector<double> &processed_reference );
+  /// Capture this cycle's ~/qp_debug content if enabled. Control thread; does not allocate.
+  void captureQpDebug( const rclcpp::Time &stamp, const SafetyPipeline &pipeline,
+                       const std::vector<double> &processed_reference );
 
-  /// Debug joint-state echo of the incoming references / outgoing commands (if enabled).
-  void publishJointStateIn( const std::vector<double> &positions );
-  void publishJointStateOut( const std::vector<double> &positions );
+  /// Capture the incoming references / outgoing commands if enabled. Control thread.
+  void captureJointStateIn( const rclcpp::Time &stamp, const std::vector<double> &positions );
+  void captureJointStateOut( const rclcpp::Time &stamp, const std::vector<double> &positions );
 
-  /// Human-readable per-joint blocked-direction analysis (used in the stall warning).
-  std::string formatBlockedDirections( const SafetyPipeline &pipeline ) const;
+  /// Publish what was captured since the last call, markers included. Non-realtime.
+  void publishDebug();
 
-  /**
-   * @brief Format collision-pair info for log warnings: "'a' <-> 'b': 0.0123 m, ...".
-   * Filters @p pairs to those with distance <= max_distance; falls back to the single
-   * pair at @p fallback_pair_index (or "unknown") if the filtered list is empty.
-   */
-  std::string formatCollisionPairs( const std::vector<CollisionResult::PairInfo> &pairs,
-                                    double max_distance, std::size_t fallback_pair_index ) const;
+  /// Call publishDebug() from a wall timer every @p period [s] while some debug output
+  /// is enabled. @p visualizer (may be null) is kept alive until stopDebugPublishing(),
+  /// and past it for a tick still running on another thread.
+  void startDebugPublishing( double period, std::shared_ptr<CollisionVisualizer> visualizer );
+  void stopDebugPublishing();
+
+  /// Record @p event for logEvents(). Control thread, does not allocate.
+  void recordEvent( const Event &event );
+
+  /// Record a Stalled or Parked event named after the joint pushed back hardest, plus a
+  /// BlockedDirection event per blocked joint. Control thread, does not allocate.
+  void recordStall( Event::Type type, const SafetyPipeline &pipeline, double min_distance );
+
+  /// Log the recorded events. Non-realtime, callable from any thread.
+  void logEvents();
 
 private:
+  /// One cycle of ~/qp_debug content, sized by configure().
+  struct QpDebugSnapshot {
+    rclcpp::Time stamp{ int64_t{ 0 }, RCL_ROS_TIME };
+    Eigen::VectorXd v_des, v_cmd, box_lb, box_ub, q_cmd;
+    std::vector<double> q_ref;
+    std::size_t num_pairs{ 0 };
+    std::vector<std::size_t> pair_indices;
+    Eigen::VectorXd pair_distances, pair_rhs, pair_velocities;
+    bool solved{ false };
+    bool braking{ false };
+    bool push_out_relaxed{ false };
+    bool bounds_conflict{ false };
+    double solve_time_us{ 0.0 };
+    long iterations{ 0 };
+  };
+
+  struct JointStateSnapshot {
+    rclcpp::Time stamp{ int64_t{ 0 }, RCL_ROS_TIME };
+    std::vector<double> position;
+  };
+
+  struct JointStateChannel {
+    DebugHandoff<JointStateSnapshot> handoff;
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr pub;
+  };
+
+  void captureJointState( JointStateChannel &channel, const rclcpp::Time &stamp,
+                          const std::vector<double> &positions );
+  /// Joint @p joint if the reference drives it but it does not move.
+  std::optional<BlockedJoint> blockedJoint( const SafetyPipeline &pipeline, std::size_t joint ) const;
+  /// Log one event. Requires debug_mutex_ for the names.
+  void logEvent( const Event &event ) const;
+  std::string describe( const BlockedJoint &blocked ) const;
+  const std::string &pairName( std::size_t pair_index ) const;
+  /// Run the debug timer iff some output is enabled. Requires timer_mutex_.
+  void updateDebugTimer();
+  /// The message of a not yet published capture, or nothing. Require debug_mutex_.
+  std::optional<sensor_msgs::msg::JointState> buildJointState( JointStateChannel &channel );
+  std::optional<hector_ros_controllers_msgs::msg::SafetyQpDebug> buildQpDebug();
+
   /// Trivially-copyable view of the status fields written from the controller update
   /// thread; see updateSnapshot() for the synchronization contract.
   struct StatusSnapshot {
@@ -110,6 +195,8 @@ private:
     std::vector<std::string> joint_names;
     std::vector<double> stiff_current_limits;
     std::vector<double> compliant_current_limits;
+    bool current_limits_enabled{ false };
+    bool collision_check_enabled{ false };
   };
   realtime_tools::RealtimeThreadSafeBox<StatusConfig> config_box_;
 
@@ -118,10 +205,25 @@ private:
 
   std::atomic<bool> qp_debug_enabled_{ false };
   rclcpp::Publisher<hector_ros_controllers_msgs::msg::SafetyQpDebug>::SharedPtr qp_debug_pub_;
+  DebugHandoff<QpDebugSnapshot> qp_handoff_;
 
   std::atomic<bool> debug_js_enabled_{ false };
-  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr debug_in_js_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr debug_out_js_pub_;
+  JointStateChannel js_in_;
+  JointStateChannel js_out_;
+
+  /// Written by configure(), read by publishDebug() while it builds.
+  std::mutex debug_mutex_;
+  std::vector<std::string> debug_joint_names_;
+  std::vector<std::string> pair_names_; ///< "a<->b" per collision pair index
+
+  realtime_tools::LockFreeSPSCQueue<Event, 64> events_;
+  std::atomic<std::size_t> dropped_events_{ 0 }; ///< events the full queue could not take
+  std::mutex events_mutex_;                      ///< logEvents() is the queue's only consumer
+
+  /// Parameter callbacks, activation and the timer itself run on different threads.
+  std::mutex timer_mutex_;
+  rclcpp::TimerBase::SharedPtr debug_timer_;
+  std::shared_ptr<CollisionVisualizer> debug_visualizer_;
 
   std::shared_ptr<rclcpp::ParameterEventHandler> param_subscriber_;
   std::shared_ptr<rclcpp::ParameterCallbackHandle> cb_handle_debug_pubs_;
