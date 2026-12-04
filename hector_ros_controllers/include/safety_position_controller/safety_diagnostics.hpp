@@ -66,7 +66,7 @@ public:
       NewReference,
       BlockedDirection
     };
-    Type type{ Type::NewReference };
+    Type type;
     double min_distance{ 0.0 };      ///< [m]
     double stall_time{ 0.0 };        ///< [s]
     std::size_t pair_index{ kNone }; ///< closest pair of a contact
