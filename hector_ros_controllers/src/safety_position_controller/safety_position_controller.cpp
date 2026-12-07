@@ -688,26 +688,6 @@ bool SafetyPositionController::setup_pipeline_on_activate()
   cfg.stall_park.park_timeout = params_.stall_park_timeout;
   cfg.velocity_mode = velocity_mode_;
 
-  if ( velocity_mode_ ) {
-    std::string ignored;
-    if ( std::any_of( cfg.deviation_limits.begin(), cfg.deviation_limits.end(),
-                      []( const double limit ) { return limit > 0.0; } ) ) {
-      ignored += " joint_deviation_limits";
-    }
-    if ( params_.reference_leash_time > 0.0 ) {
-      ignored += " reference_leash_time";
-    }
-    if ( params_.tracking_leash > 0.0 ) {
-      ignored += " tracking_leash";
-    }
-    if ( !ignored.empty() ) {
-      RCLCPP_WARN( get_node()->get_logger(),
-                   "Ignoring%s: they bound the commanded position against a target, and a "
-                   "velocity reference has none.",
-                   ignored.c_str() );
-    }
-  }
-
   // Tunneling check: if one full-speed step can cross the whole braking zone, the damper
   // may be skipped over between two collision checks. Comparing the joint step [rad]
   // against the zone width [m] assumes a ~1 m lever arm, so this is a conservative

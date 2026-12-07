@@ -81,7 +81,7 @@ cases: the collision check and the safety boxes need to know where the robot is.
 | Written to the hardware | the commanded position | the commanded velocity |
 | Who integrates | the pipeline (`cmd_`) | the hardware |
 | Checked configuration | the command about to be written | the measurement plus one step |
-| Reference leash, deviation boxes, tracking leash | active | dropped, with a warning if configured |
+| Reference leash, deviation boxes, tracking leash | active | dropped |
 | A reference that stops being updated | is reached and held | is consumed, so the joint brakes |
 | A cycle the pipeline cannot run | leaves the last command, which holds | writes zero velocity |
 | Park released by | a target that differs from the abandoned one | letting the demand go and asking again |

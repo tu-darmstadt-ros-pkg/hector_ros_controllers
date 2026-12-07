@@ -765,9 +765,42 @@ TEST_F( SafetyPositionControllerTest, QpDebugIsPublishedOffTheControlThread )
     EXPECT_EQ( msg.q_cmd[i], pipeline.commandedPositions()[idx] );
     EXPECT_EQ( msg.v_des[i], pipeline.qpInput().v_des[idx] );
     EXPECT_EQ( msg.q_ref[i], controller_->reference_values_[i] );
+    EXPECT_TRUE( std::isnan( msg.v_ref[i] ) ) << "a position reference has no velocity";
   }
   EXPECT_GT( msg.v_cmd[0], 0.0 ) << "joint1 was moving toward its reference";
   EXPECT_EQ( msg.solved, pipeline.lastResult().solved );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeQpDebugCarriesTheReferenceAsAVelocity )
+{
+  initController( {}, false, false, "test_robot.urdf",
+                  { rclcpp::Parameter( "interface_type", "velocity" ),
+                    rclcpp::Parameter( "publish_qp_debug", true ) } );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+  const auto node_name = std::string( controller_->get_node()->get_fully_qualified_name() );
+  auto qp_debug_mock = rtest::findPublisher<hector_ros_controllers_msgs::msg::SafetyQpDebug>(
+      controller_->get_node(), node_name + "/qp_debug" );
+  ASSERT_TRUE( qp_debug_mock );
+  hector_ros_controllers_msgs::msg::SafetyQpDebug msg;
+  EXPECT_CALL( *qp_debug_mock, publish( ::testing::_ ) ).WillOnce( ::testing::SaveArg<0>( &msg ) );
+
+  hector_test::reference( *controller_, 0 ) = 0.5;
+  hector_test::reference( *controller_, 1 ) = 0.0;
+  hector_test::reference( *controller_, 2 ) = 0.0;
+  ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  controller_->diagnostics_->publishDebug();
+
+  ASSERT_EQ( msg.v_ref.size(), controlled_joints_.size() );
+  ASSERT_EQ( msg.q_ref.size(), controlled_joints_.size() );
+  EXPECT_EQ( msg.v_ref[0], 0.5 );
+  EXPECT_EQ( msg.v_ref[1], 0.0 );
+  for ( const double q : msg.q_ref ) {
+    EXPECT_TRUE( std::isnan( q ) ) << "a velocity reference has no position";
+  }
 }
 
 TEST_F( SafetyPositionControllerTest, DebugJointStatesArePublishedOffTheControlThread )
