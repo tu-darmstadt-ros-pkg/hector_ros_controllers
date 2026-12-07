@@ -160,13 +160,22 @@ public:
     }
   }
 
+  // Mock hardware that integrates the velocity command over one 10 ms cycle.
+  void followVelocityCommands()
+  {
+    for ( size_t i = 0; i < controlled_joints_.size(); ++i ) {
+      const auto index = static_cast<size_t>( controller_->joint_index_[i] );
+      hw_state_values_[index] = hw_state_values_[index] + hw_cmd_values_[i] * 0.01;
+    }
+  }
+
   // Full chainable update. Unlike callUpdate() this also runs
   // update_reference_from_subscribers(), i.e. the non-chained "~/commands" path.
-  controller_interface::return_type callFullUpdate()
+  controller_interface::return_type
+  callFullUpdate( const std::chrono::milliseconds period = std::chrono::milliseconds( 10 ) )
   {
     rclcpp::Time now( 0, 0, RCL_ROS_TIME );
-    rclcpp::Duration period( std::chrono::milliseconds( 10 ) );
-    return controller_->update( now, period );
+    return controller_->update( now, rclcpp::Duration( period ) );
   }
 
   void sendCommand( const std::vector<double> &positions )
@@ -2563,7 +2572,8 @@ class SafetyPositionControllerAllocationTest
 public:
   /// Init with collision checking, debug output and broadphase as the parameters say.
   /// @return false if this build cannot be allocation-free
-  bool initForAllocationTest( const std::vector<rclcpp::Parameter> &extra_params = {} )
+  bool initForAllocationTest( const std::vector<rclcpp::Parameter> &extra_params = {},
+                              const std::string &command_interface = "position" )
   {
     const bool debug = std::get<0>( GetParam() );
     const bool broadphase = std::get<1>( GetParam() );
@@ -2584,7 +2594,7 @@ public:
     params.insert( params.end(), extra_params.begin(), extra_params.end() );
     initController( {}, true, false, "test_robot_collision.urdf", params );
     configureController();
-    setupHardwareInterfaces();
+    setupHardwareInterfaces( {}, command_interface );
     findMocks();
     EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
     activateController();
@@ -2599,7 +2609,11 @@ public:
     const auto result = callUpdate();
     allocation_counter::counting = false;
     EXPECT_EQ( result, controller_interface::return_type::OK );
-    followCommands();
+    if ( controller_->velocity_mode_ ) {
+      followVelocityCommands();
+    } else {
+      followCommands();
+    }
     // Off the control thread, so outside the count
     if ( std::get<0>( GetParam() ) ) {
       controller_->diagnostics_->publishDebug();
@@ -2623,6 +2637,25 @@ TEST_P( SafetyPositionControllerAllocationTest, SteadyStateUpdateDoesNotAllocate
     hector_test::reference( *controller_, 0 ) = 0.8 * std::sin( t );
     hector_test::reference( *controller_, 1 ) = 0.8 * std::cos( 0.7 * t );
     hector_test::reference( *controller_, 2 ) = 0.5 * std::sin( 1.3 * t );
+    const long allocations = countedUpdate();
+    allocating_cycles += i >= 50 && allocations > 0 ? 1 : 0;
+  }
+  EXPECT_EQ( allocating_cycles, 0 );
+}
+
+TEST_P( SafetyPositionControllerAllocationTest, VelocityModeUpdateDoesNotAllocate )
+{
+  // Velocity mode adds the reference consumption to every cycle
+  if ( !initForAllocationTest( { rclcpp::Parameter( "interface_type", "velocity" ) },
+                               "velocity" ) ) {
+    GTEST_SKIP() << "broadphase is allocation-free only with NDEBUG";
+  }
+  int allocating_cycles = 0;
+  for ( int i = 0; i < 600; ++i ) {
+    const double t = 0.02 * i;
+    hector_test::reference( *controller_, 0 ) = 0.8 * std::cos( t );
+    hector_test::reference( *controller_, 1 ) = 0.8 * std::sin( 0.7 * t );
+    hector_test::reference( *controller_, 2 ) = 0.5 * std::cos( 1.3 * t );
     const long allocations = countedUpdate();
     allocating_cycles += i >= 50 && allocations > 0 ? 1 : 0;
   }
@@ -2912,6 +2945,94 @@ TEST_F( SafetyPositionControllerTest, VelocityModeDeactivationStopsTheJoints )
   EXPECT_NEAR( hw_cmd_values_[0], 0.0, 1e-9 );
   EXPECT_NEAR( hw_cmd_values_[1], 0.0, 1e-9 );
   EXPECT_NEAR( hw_cmd_values_[2], 0.0, 1e-9 );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeBusyReferenceIsNoDemand )
+{
+  // Last cycle's demand was consumed, so a busy reference must brake, not replay it
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  for ( int i = 0; i < 20; ++i ) {
+    hector_test::reference( *controller_, 0 ) = 0.5;
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+    followVelocityCommands();
+  }
+  ASSERT_NEAR( hw_cmd_values_[0], 0.5, 1e-6 );
+
+  hector_test::reference( *controller_, 0 ) = 0.5;
+  {
+    std::unique_lock<std::shared_mutex> busy(
+        controller_->ordered_exported_reference_interfaces_[0]->get_mutex() );
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  }
+  EXPECT_LT( hw_cmd_values_[0], 0.5 - 0.01 ) << "the joint brakes";
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeStateWatchdogParksUntilTheDemandRestarts )
+{
+  // A stick held through the outage resends the abandoned demand
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  const auto drive = [&]( const double demand, const int cycles ) {
+    for ( int i = 0; i < cycles; ++i ) {
+      hector_test::reference( *controller_, 0 ) = demand;
+      ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+      followVelocityCommands();
+    }
+  };
+  drive( 0.5, 20 );
+  ASSERT_NEAR( hw_cmd_values_[0], 0.5, 1e-6 );
+
+  const double position = hw_state_values_[static_cast<size_t>( controller_->joint_index_[0] )];
+  setStateValue( "joint1", std::numeric_limits<double>::quiet_NaN() );
+  for ( int i = 0; i < 20; ++i ) {
+    hector_test::reference( *controller_, 0 ) = 0.5;
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  }
+  setStateValue( "joint1", position );
+
+  drive( 0.5, 30 );
+  EXPECT_TRUE( controller_->pipeline_->parked() );
+  EXPECT_NEAR( hw_cmd_values_[0], 0.0, 1e-9 ) << "a held demand must not restart the motion";
+
+  drive( 0.0, 1 );
+  drive( 0.5, 20 );
+  EXPECT_NEAR( hw_cmd_values_[0], 0.5, 1e-6 ) << "letting go and asking again resumes";
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeTopicTimeoutCountsMeasuredTime )
+{
+  // 0.2 s of 20 ms cycles is 10 cycles, counting at the nominal 100 Hz would allow 20
+  initController( {}, false, false, "test_robot.urdf",
+                  { rclcpp::Parameter( "interface_type", "velocity" ),
+                    rclcpp::Parameter( "velocity_command_timeout", 0.2 ) } );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  const std::chrono::milliseconds period( 20 );
+  sendCommand( { 0.5, 0.0, 0.0 } );
+  ASSERT_EQ( callFullUpdate( period ), controller_interface::return_type::OK );
+  int lapsed_at = -1;
+  for ( int i = 1; i < 40 && lapsed_at < 0; ++i ) {
+    ASSERT_EQ( callFullUpdate( period ), controller_interface::return_type::OK );
+    if ( i > 5 && hw_cmd_values_[0] < 0.4 ) {
+      lapsed_at = i;
+    }
+  }
+  EXPECT_EQ( lapsed_at, 10 + 1 );
 }
 
 int main( int argc, char **argv )

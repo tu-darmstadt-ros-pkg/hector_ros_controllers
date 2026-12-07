@@ -302,8 +302,7 @@ private:
   realtime_tools::RealtimeBuffer<std::shared_ptr<CmdType>> rt_command_ptr_;
   rclcpp::Subscription<CmdType>::SharedPtr joints_command_subscriber_;
   std::atomic<bool> command_is_fresh_{ false }; ///< a message arrived since the last cycle
-  long command_age_cycles_{ 0 };                ///< cycles since the last ~/commands message
-  long command_timeout_cycles_{ 0 };            ///< velocity_command_timeout in cycles; 0 disables
+  rclcpp::Duration command_age_{ 0, 0 };        ///< since the last message, exact in nanoseconds
 
   // Periodic status timer
   rclcpp::TimerBase::SharedPtr status_timer_;

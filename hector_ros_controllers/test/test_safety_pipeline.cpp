@@ -927,6 +927,31 @@ TEST( SafetyPipeline, VelocityModeFollowsAMeasurementThatJumps )
       << "the checked configuration follows the measurement";
 }
 
+TEST( SafetyPipeline, VelocityModeLooksAheadByTheMeasuredPeriod )
+{
+  // An overrunning loop puts the next cycle further away than qp.dt
+  Pipeline pipeline( makeVelocityConfig( 1 ) );
+  std::vector<double> measured{ 0.0 };
+  for ( int i = 0; i < 100; ++i ) { velocityCycle( pipeline, { 0.5 }, measured ); }
+  ASSERT_NEAR( pipeline.velocity()[0], 0.5, 1e-6 );
+
+  pipeline.prepare( { 0.5 }, measured, false, 3.0 * kDt );
+  EXPECT_NEAR( pipeline.commandedPositions()[0], measured[0] + 0.5 * 3.0 * kDt, 1e-9 );
+}
+
+TEST( SafetyPipeline, VelocityModeCycleWithoutTimeCommandsZero )
+{
+  // A position command left as it is holds, a velocity command left as it is moves
+  Pipeline pipeline( makeVelocityConfig( 1 ) );
+  std::vector<double> measured{ 0.0 };
+  for ( int i = 0; i < 100; ++i ) { velocityCycle( pipeline, { 0.5 }, measured ); }
+  ASSERT_NEAR( pipeline.velocity()[0], 0.5, 1e-6 );
+
+  pipeline.prepare( { 0.5 }, measured, false, 0.0 );
+  pipeline.step( Pipeline::CollisionObservation{} );
+  EXPECT_EQ( pipeline.velocity()[0], 0.0 );
+}
+
 TEST( SafetyPipeline, VelocityModeNaNReferenceBrakesAtTheDecelerationLimit )
 {
   Pipeline pipeline( makeVelocityConfig( 1 ) );

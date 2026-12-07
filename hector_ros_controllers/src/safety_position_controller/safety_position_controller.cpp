@@ -344,13 +344,7 @@ SafetyPositionController::on_activate( const rclcpp_lifecycle::State & )
   // drop commands received while inactive
   rt_command_ptr_ = realtime_tools::RealtimeBuffer<std::shared_ptr<CmdType>>( nullptr );
   command_is_fresh_.store( false, std::memory_order_relaxed );
-  command_age_cycles_ = 0;
-  // Never rounds down to zero, which is the value that disables the timeout: asking for
-  // a stricter one than the control period must not turn it off.
-  command_timeout_cycles_ =
-      params_.velocity_command_timeout > 0.0
-          ? std::max( 1L, std::lround( params_.velocity_command_timeout * get_update_rate() ) )
-          : 0L;
+  command_age_ = rclcpp::Duration( 0, 0 );
   state_read_failure_time_ = 0.0;
   park_on_recovery_pending_ = false;
   last_manipulability_ = 0.0;
@@ -377,8 +371,15 @@ controller_interface::CallbackReturn
 SafetyPositionController::on_deactivate( const rclcpp_lifecycle::State & )
 {
   // A velocity left in the released interfaces keeps the joint moving
+  // hcm neutralizes them too. Off the control thread, so it may wait for the handle
   if ( velocity_mode_ ) {
-    write_commands( get_node()->now(), zero_commands_ );
+    for ( size_t i = 0; i < params_.joints.size() && i < command_interfaces_.size(); ++i ) {
+      if ( !command_interfaces_[i].set_value( 0.0, std::numeric_limits<unsigned int>::max() ) ) {
+        RCLCPP_ERROR( get_node()->get_logger(),
+                      "Could not write zero velocity to '%s' on deactivation.",
+                      params_.joints[i].c_str() );
+      }
+    }
   }
   status_timer_.reset();
   diagnostics_->stopDebugPublishing();
@@ -433,7 +434,7 @@ SafetyPositionController::on_export_reference_interfaces_list()
 
 controller_interface::return_type
 SafetyPositionController::update_reference_from_subscribers( const rclcpp::Time &,
-                                                             const rclcpp::Duration & )
+                                                             const rclcpp::Duration &period )
 {
   // In chained mode, references come from upstream controller
   if ( is_in_chained_mode() ) {
@@ -463,16 +464,19 @@ SafetyPositionController::update_reference_from_subscribers( const rclcpp::Time 
   if ( velocity_mode_ ) {
     // A lapsed message leaves the consumed references at NaN, so the joints brake
     if ( command_is_fresh_.exchange( false, std::memory_order_relaxed ) ) {
-      command_age_cycles_ = 0;
-    } else if ( command_timeout_cycles_ > 0 ) {
-      if ( command_age_cycles_ >= command_timeout_cycles_ ) {
+      command_age_ = rclcpp::Duration( 0, 0 );
+    } else if ( params_.velocity_command_timeout > 0.0 ) {
+      // Checked before the period is added, so the demand counts for at least one cycle
+      if ( command_age_ >= rclcpp::Duration::from_seconds( params_.velocity_command_timeout ) ) {
         RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(),
                               throttle_logging_msg,
                               "No velocity command for %.2f s; braking to a stop.",
                               params_.velocity_command_timeout );
         return controller_interface::return_type::OK;
       }
-      ++command_age_cycles_;
+      if ( period > rclcpp::Duration( 0, 0 ) ) {
+        command_age_ += period;
+      }
     }
   }
 
@@ -480,8 +484,8 @@ SafetyPositionController::update_reference_from_subscribers( const rclcpp::Time 
            hector_ros_controllers::write_references( ordered_exported_reference_interfaces_, data );
        busy > 0 ) {
     RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(), throttle_logging_msg,
-                          "%zu reference interfaces were busy; they keep their previous target",
-                          busy );
+                          "%zu reference interfaces were busy; they keep their previous %s", busy,
+                          velocity_mode_ ? "value, which is no demand" : "target" );
   }
   return controller_interface::return_type::OK;
 }
@@ -495,7 +499,9 @@ SafetyPositionController::update_and_write_commands( const rclcpp::Time &time,
            ordered_exported_reference_interfaces_, reference_values_ );
        busy > 0 ) {
     RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(), throttle_logging_msg,
-                          "%zu reference interfaces were busy; keeping their last target", busy );
+                          "%zu reference interfaces were busy; %s", busy,
+                          velocity_mode_ ? "no demand from them this cycle"
+                                         : "keeping their last target" );
   }
   // Debug: incoming joint states
   diagnostics_->captureJointStateIn( time, reference_values_ );
@@ -898,13 +904,13 @@ bool SafetyPositionController::wait_for_srdf()
 void SafetyPositionController::log_parameters() const
 {
   RCLCPP_INFO( get_node()->get_logger(),
-               "SafetyPositionController config: joints=%zu, collisions=%s, broadphase=%s, "
-               "padding=%.4f, safety_zone=%.4f, cache_eps=%.1e, debug_viz=%s, "
+               "SafetyPositionController config: interface=%s, joints=%zu, collisions=%s, "
+               "broadphase=%s, padding=%.4f, safety_zone=%.4f, cache_eps=%.1e, debug_viz=%s, "
                "publish_distances=%s, hold_unrequested=%s",
-               params_.joints.size(), params_.check_self_collisions ? "ON" : "OFF",
-               params_.use_broadphase ? "ON" : "OFF", params_.collision_padding,
-               params_.collision_safety_zone, params_.collision_cache_epsilon,
-               params_.debug_visualize_collisions ? "ON" : "OFF",
+               params_.interface_type.c_str(), params_.joints.size(),
+               params_.check_self_collisions ? "ON" : "OFF", params_.use_broadphase ? "ON" : "OFF",
+               params_.collision_padding, params_.collision_safety_zone,
+               params_.collision_cache_epsilon, params_.debug_visualize_collisions ? "ON" : "OFF",
                params_.publish_collision_distances ? "ON" : "OFF",
                params_.hold_unrequested_joints ? "ON" : "OFF" );
   RCLCPP_INFO( get_node()->get_logger(),

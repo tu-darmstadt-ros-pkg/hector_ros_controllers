@@ -106,7 +106,7 @@ public:
    */
   explicit SafetyPipeline( Config config );
 
-  /// Rebase to the measured state and park on the next prepare() (E-stop, state-read
+  /// Rebase to the measured state and park on the next prepare() (state-read
   /// failures): the reference in effect at that moment is abandoned, so nothing moves
   /// until a new one arrives.
   void invalidate()

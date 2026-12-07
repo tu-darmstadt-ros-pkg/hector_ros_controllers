@@ -10,10 +10,10 @@ velocities; see [Interface kind](#interface-kind).
 
 | Class / file | Role | ROS? |
 |---|---|---|
-| `SafetyPositionController` | ros2_control shell: lifecycle, interfaces, E-stop, bypass, reference unwrap/clamp, event → event log/status translation | yes |
+| `SafetyPositionController` | ros2_control shell: lifecycle, interfaces, bypass, reference unwrap/clamp, event → event log/status translation | yes |
 | `SafetyPipeline` | Per-cycle control law: desired velocity + reference leash, position/deviation/tracking boxes, constraint projection, solve, integration, stall/park. Returns **events**, never logs | no |
 | `SafetyQpLimiter` | The dense QP itself (velocity boxes, braking bounds, collision dampers, tiered infeasibility relaxation) | no |
-| `StallParkMonitor` | Stall / park state machine (park latch survives E-stop) | no |
+| `StallParkMonitor` | Stall / park state machine (park latch survives a rebase) | no |
 | `CollisionChecker` | Pinocchio + coal self-collision distances and gradients | yes (logging only) |
 | `CollisionVisualizer` | RViz markers on `~/debug_collision_geometry`: distance lines colored by approach direction, optionally the collision geometry | yes |
 | `CollisionObserver` | Assembles the check configuration (measured + commanded overlay), runs the checker, caches results, edge-triggers padding contact (released only 5 mm beyond the padding) | no |
@@ -43,15 +43,13 @@ flowchart TB
     OBS -.->|min distance, pairs| DIAG
 ```
 
-The E-stop path bypasses all of this: the controller holds the latched positions and
-calls `pipeline->invalidate()`, so on release the pipeline rebases to the measured state
-and parks — the arm holds until the reference changes by more than
-`park_resume_reference_threshold`.
-
-Two more routes reach that same rebase-and-park, both through `note_state_unobservable()`
-and its `state_read_timeout`: joint states that stay unreadable, and a joint that has left
-its command by more than twice `tracking_leash` (`SafetyPipeline::measurementDiverged()`,
-position mode only — a velocity command is not something a joint can fall behind).
+Two routes bypass all of this, both through `note_state_unobservable()` and its
+`state_read_timeout`: joint states that stay unreadable, and a joint that has left its
+command by more than twice `tracking_leash` (`SafetyPipeline::measurementDiverged()`,
+position mode only, since a velocity command is not something a joint can fall behind).
+Both call `pipeline->invalidate()`, so the pipeline rebases to the measured state and parks
+until a new reference arrives. The E-stop is not handled here: the controller manager stops
+the controller and the hardware holds.
 The second one matters because the collision check runs at the *commanded* configuration:
 once the robot is somewhere else, that check is validating a pose the robot has left. It is
 also what keeps a continuous joint's wrapped lag from reaching pi, where it would name the
@@ -94,13 +92,13 @@ the commanded motion is near zero although the reference asks for it, and in pos
 the tracking leash is what drove the command to zero against a joint that could not follow.
 Without it, a mechanical blockage nothing in the model knows about leaves the commanded
 velocity untouched, so it is the operator holding the demand who decides how long the joint
-pushes. Blockages the QP does see - collisions, position limits - still stall and park in
+pushes. Blockages the QP does see (collisions, position limits) still stall and park in
 both modes.
 
 The three bounds are dropped because each of them relates the command to a position target:
 a velocity reference has none, and the hardware integrating means the command cannot run
-ahead of the joint in the first place. Leaving them on would not bound anything - a box
-around a command that is re-centred on the measurement every cycle is empty - but their
+ahead of the joint in the first place. Leaving them on would not bound anything, because a box
+around a command that is re-centred on the measurement every cycle is empty, but their
 braking envelope would silently cap the speed at `sqrt(2 * a_dec * limit)`.
 
 Velocity references are consumed (set to `NaN`) at the end of every cycle. A chained
@@ -128,7 +126,7 @@ the safety pipeline had to intervene, modified) command to the hardware in both 
 A `NaN` reference (per joint) means "no target": it demands zero velocity, so the joint
 brakes to a smooth stop at the deceleration limit and holds. References are reset to NaN
 on activation and when the reference source changes, so a stale target can never be
-resumed there. An E-stop release does not reset them: it parks instead, which latches the
+resumed there. A state-read timeout does not reset them: it parks instead, which latches the
 reference in effect as abandoned and holds until a reference arrives that differs from it.
 
 ## Performance baseline

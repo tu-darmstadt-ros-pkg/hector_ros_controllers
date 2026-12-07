@@ -34,7 +34,7 @@ public:
   bool parked() const { return parked_; }
   double stallTime() const { return stall_time_; }
 
-  /// Reset stall accumulation (rebase after E-stop / state invalidation). Park survives.
+  /// Reset stall accumulation (rebase after state invalidation). Park survives.
   void resetStall()
   {
     stall_time_ = 0.0;

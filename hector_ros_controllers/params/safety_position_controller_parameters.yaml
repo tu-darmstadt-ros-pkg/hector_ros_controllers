@@ -30,8 +30,8 @@ safety_position_controller:
       falls away and the joints brake at their deceleration limit, so a sender that dies
       mid-motion does not leave the last velocity running. Chained references carry no
       freshness of their own and are consumed every cycle instead, which brakes within one
-      cycle of an upstream that stops writing - which also means a chained velocity
-      upstream must run at the controller manager's rate, not slower. 0 disables the
+      cycle of an upstream that stops writing. A chained velocity upstream therefore has
+      to write at this controller's update rate or faster. 0 disables the
       timeout; any other value is at least one cycle. Ignored in position mode, where a
       target that is no longer updated is simply reached and held.
     validation:
@@ -223,8 +223,8 @@ safety_position_controller:
       the blocking obstacle later moves away (no unexpected delayed motion). Tracking
       resumes only when the reference changes by more than
       park_resume_reference_threshold on any joint, i.e. on a new command. Should be
-      larger than qp_stall_timeout. 0 disables stall-parking; an E-stop release or a
-      state-read timeout still parks regardless.
+      larger than qp_stall_timeout. 0 disables stall-parking; a state-read timeout
+      still parks regardless.
     validation:
       bounds<>: [0.0, 3600.0]
 
@@ -236,7 +236,7 @@ safety_position_controller:
       per-joint reference change in [rad] relative to the reference latched at park time.
       In velocity mode a demand cannot be compared to a target, since a held stick keeps
       sending the abandoned one; the limb is released by letting go and asking again, and
-      this is the demand magnitude in [rad/s] that counts as either - below it the stick
+      this is the demand magnitude in [rad/s] that separates the two. Below it the stick
       reads as released, above it as asking.
     validation:
       bounds<>: [0.0001, 10.0]

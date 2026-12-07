@@ -278,7 +278,11 @@ SafetyPipeline::Events SafetyPipeline::step( const CollisionObservation &obs )
 
   Events events;
   if ( period_ <= 0.0 ) {
-    return events; // no time passed: nothing moves, no timer runs
+    // No time passed. A position left as it is holds, a velocity must be zeroed
+    if ( config_.velocity_mode ) {
+      vel_.setZero();
+    }
+    return events;
   }
 
   // ---- Solve, integrate, clamp ----
