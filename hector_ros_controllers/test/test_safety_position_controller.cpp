@@ -2,6 +2,7 @@
 #include "test_helpers.hpp"
 #include <algorithm>
 
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
 
 #include <cerrno>
@@ -109,7 +110,8 @@ public:
     ASSERT_EQ( controller_->export_reference_interfaces().size(), controller_->params_.joints.size() );
   }
 
-  void setupHardwareInterfaces( const std::vector<std::string> &joints = {} )
+  void setupHardwareInterfaces( const std::vector<std::string> &joints = {},
+                                const std::string &command_interface = "position" )
   {
     auto cj = joints.empty() ? controlled_joints_ : joints;
 
@@ -122,7 +124,7 @@ public:
     state_ifaces_.clear();
 
     for ( size_t i = 0; i < cj.size(); ++i ) {
-      cmd_ifaces_.push_back( hw_cmd_values_.make_command( i, cj[i], "position" ) );
+      cmd_ifaces_.push_back( hw_cmd_values_.make_command( i, cj[i], command_interface ) );
     }
     for ( size_t i = 0; i < controller_->all_joint_names_.size(); ++i ) {
       state_ifaces_.push_back(
@@ -172,6 +174,8 @@ public:
     auto msg = std::make_shared<safety_position_controller::CmdType>();
     msg->data = positions;
     controller_->rt_command_ptr_.writeFromNonRT( msg );
+    // As the ~/commands subscriber does, so velocity mode sees a fresh message
+    controller_->command_is_fresh_.store( true );
   }
 };
 
@@ -2662,6 +2666,253 @@ TEST_P( SafetyPositionControllerAllocationTest, SafetyEventsDoNotAllocate )
 
 INSTANTIATE_TEST_SUITE_P( DebugAndBroadphase, SafetyPositionControllerAllocationTest,
                           ::testing::Combine( ::testing::Bool(), ::testing::Bool() ) );
+
+// ============================================================================
+// Velocity mode: velocity references in, velocity commands out
+// ============================================================================
+
+namespace
+{
+const std::vector<rclcpp::Parameter> kVelocityMode{
+    rclcpp::Parameter( "interface_type", "velocity" ) };
+} // namespace
+
+TEST_F( SafetyPositionControllerTest, VelocityModeExportsAndClaimsVelocityInterfaces )
+{
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+
+  const auto commands = controller_->command_interface_configuration();
+  EXPECT_THAT( commands.names,
+               ::testing::ElementsAre( "joint1/velocity", "joint2/velocity", "joint3/velocity" ) );
+  // The collision check and the rebase need positions
+  const auto states = controller_->state_interface_configuration();
+  EXPECT_THAT( states.names, ::testing::Each( ::testing::EndsWith( "/position" ) ) );
+
+  const auto &refs = controller_->ordered_exported_reference_interfaces_;
+  ASSERT_EQ( refs.size(), controlled_joints_.size() );
+  for ( const auto &ref : refs ) { EXPECT_EQ( ref->get_interface_name(), "velocity" ); }
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeDropsTheBoundsThatNeedAPositionTarget )
+{
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  // The defaults are all non-zero, so this is the parameters being ignored, not unset.
+  ASSERT_GT( controller_->params_.tracking_leash, 0.0 );
+  ASSERT_GT( controller_->params_.reference_leash_time, 0.0 );
+  const auto &config = controller_->pipeline_->config();
+  EXPECT_EQ( config.tracking_leash, 0.0 );
+  EXPECT_EQ( config.reference_leash_time, 0.0 );
+  EXPECT_THAT( config.deviation_limits, ::testing::Each( 0.0 ) );
+  EXPECT_TRUE( config.velocity_mode );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeWritesTheCommandedVelocity )
+{
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  std::vector<double> position( controlled_joints_.size(), 0.0 );
+  for ( int i = 0; i < 100; ++i ) {
+    hector_test::reference( *controller_, 0 ) = 0.5;
+    hector_test::reference( *controller_, 1 ) = 0.0;
+    hector_test::reference( *controller_, 2 ) = 0.0;
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+    for ( size_t j = 0; j < position.size(); ++j ) {
+      position[j] += hw_cmd_values_[j] * 0.01; // the hardware integrates
+      setStateValue( controlled_joints_[j], position[j] );
+    }
+  }
+  EXPECT_NEAR( hw_cmd_values_[0], 0.5, 1e-6 ) << "the written command is a velocity";
+  EXPECT_NEAR( hw_cmd_values_[1], 0.0, 1e-9 );
+  // 1 s at 0.5 rad/s less the ramp's v^2 / (2 * a_acc), within the ramp's v * dt / 2
+  EXPECT_NEAR( position[0], 0.5 * 1.0 - 0.5 * 0.5 / ( 2.0 * 8.0 ), 0.5 * 0.01 );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeConsumesTheReferenceEveryCycle )
+{
+  // The chained path. A demand that is not renewed must not run twice.
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  hector_test::reference( *controller_, 0 ) = 0.5;
+  ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  EXPECT_GT( hw_cmd_values_[0], 0.0 ) << "the demand is executed on the cycle it arrives";
+  EXPECT_TRUE( std::isnan( static_cast<double>( hector_test::reference( *controller_, 0 ) ) ) );
+
+  // Upstream goes silent: the joint brakes instead of running on.
+  double previous = hw_cmd_values_[0];
+  for ( int i = 0; i < 20; ++i ) {
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+    ASSERT_LE( static_cast<double>( hw_cmd_values_[0] ), previous + 1e-9 ) << "cycle " << i;
+    previous = hw_cmd_values_[0];
+  }
+  EXPECT_NEAR( hw_cmd_values_[0], 0.0, 1e-9 );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeTopicCommandAgesOut )
+{
+  initController( {}, false, false, "test_robot.urdf",
+                  { rclcpp::Parameter( "interface_type", "velocity" ),
+                    rclcpp::Parameter( "velocity_command_timeout", 0.2 ) } );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+  ASSERT_FALSE( controller_->is_in_chained_mode() );
+
+  // Pins the exact cycle the demand lapses, not just moving early and stopped later
+  sendCommand( { 0.5, 0.0, 0.0 } );
+  ASSERT_EQ( callFullUpdate(), controller_interface::return_type::OK );
+  for ( int i = 0; i < 20; ++i ) {
+    ASSERT_EQ( callFullUpdate(), controller_interface::return_type::OK );
+  }
+  ASSERT_NEAR( hw_cmd_values_[0], 0.5, 1e-6 ) << "still at speed while the demand counts";
+
+  // Braking takes 0.24 rad/s off on the lapse cycle, well clear of the solver's slack
+  int lapsed_at = -1;
+  for ( int i = 21; i < 60 && lapsed_at < 0; ++i ) {
+    ASSERT_EQ( callFullUpdate(), controller_interface::return_type::OK );
+    if ( hw_cmd_values_[0] < 0.4 ) {
+      lapsed_at = i;
+    }
+  }
+  EXPECT_EQ( lapsed_at, 20 + 1 ) << "0.2 s at 100 Hz is 20 cycles of demand after arrival";
+  for ( int i = 0; i < 10; ++i ) {
+    ASSERT_EQ( callFullUpdate(), controller_interface::return_type::OK );
+  }
+  EXPECT_NEAR( hw_cmd_values_[0], 0.0, 1e-9 );
+
+  // A new message revives it.
+  sendCommand( { 0.5, 0.0, 0.0 } );
+  ASSERT_EQ( callFullUpdate(), controller_interface::return_type::OK );
+  EXPECT_GT( hw_cmd_values_[0], 0.0 );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeSubCycleTimeoutStillTimesOut )
+{
+  // A timeout shorter than one cycle must not fail open
+  initController( {}, false, false, "test_robot.urdf",
+                  { rclcpp::Parameter( "interface_type", "velocity" ),
+                    rclcpp::Parameter( "velocity_command_timeout", 0.004 ) } );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  sendCommand( { 0.5, 0.0, 0.0 } );
+  ASSERT_EQ( callFullUpdate(), controller_interface::return_type::OK );
+  ASSERT_GT( hw_cmd_values_[0], 0.0 ) << "the message is applied on the cycle it arrives";
+  for ( int i = 0; i < 20; ++i ) {
+    ASSERT_EQ( callFullUpdate(), controller_interface::return_type::OK );
+  }
+  EXPECT_NEAR( hw_cmd_values_[0], 0.0, 1e-9 );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeUnreadableStateWritesZero )
+{
+  // A skipped cycle holds a position servo but leaves a velocity servo running
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  for ( int i = 0; i < 20; ++i ) {
+    hector_test::reference( *controller_, 0 ) = 0.5;
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  }
+  ASSERT_NEAR( hw_cmd_values_[0], 0.5, 1e-6 );
+
+  setStateValue( "joint1", std::numeric_limits<double>::quiet_NaN() );
+  hector_test::reference( *controller_, 0 ) = 0.5;
+  ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  EXPECT_NEAR( hw_cmd_values_[0], 0.0, 1e-9 );
+  EXPECT_NEAR( hw_cmd_values_[1], 0.0, 1e-9 );
+
+  // Recovered within state_read_timeout, so it must accelerate from the written stop
+  setStateValue( "joint1", 0.0 );
+  hector_test::reference( *controller_, 0 ) = 0.5;
+  ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  EXPECT_LE( hw_cmd_values_[0], 8.0 * 0.01 + 1e-9 ) << "one acceleration step, not a jump";
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeDebugJointStatesCarryVelocities )
+{
+  // A velocity in the position field would plot as a joint sitting at 0.5 rad
+  initController( {}, false, false, "test_robot.urdf",
+                  { rclcpp::Parameter( "interface_type", "velocity" ),
+                    rclcpp::Parameter( "publish_debug_joint_states", true ) } );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+  const auto node_name = std::string( controller_->get_node()->get_fully_qualified_name() );
+  auto in_mock = rtest::findPublisher<sensor_msgs::msg::JointState>(
+      controller_->get_node(), node_name + "/debug_in_joint_states" );
+  auto out_mock = rtest::findPublisher<sensor_msgs::msg::JointState>(
+      controller_->get_node(), node_name + "/debug_out_joint_states" );
+  ASSERT_TRUE( in_mock && out_mock );
+  sensor_msgs::msg::JointState in_msg, out_msg;
+  EXPECT_CALL( *in_mock, publish( ::testing::_ ) ).WillOnce( ::testing::SaveArg<0>( &in_msg ) );
+  EXPECT_CALL( *out_mock, publish( ::testing::_ ) ).WillOnce( ::testing::SaveArg<0>( &out_msg ) );
+
+  for ( int i = 0; i < 20; ++i ) {
+    hector_test::reference( *controller_, 0 ) = 0.5;
+    hector_test::reference( *controller_, 1 ) = 0.0;
+    hector_test::reference( *controller_, 2 ) = 0.0;
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  }
+  controller_->diagnostics_->publishDebug();
+
+  EXPECT_TRUE( in_msg.position.empty() );
+  ASSERT_EQ( in_msg.velocity.size(), controlled_joints_.size() );
+  EXPECT_NEAR( in_msg.velocity[0], 0.5, 1e-9 );
+
+  EXPECT_TRUE( out_msg.position.empty() );
+  ASSERT_EQ( out_msg.velocity.size(), controlled_joints_.size() );
+  EXPECT_NEAR( out_msg.velocity[0], 0.5, 1e-6 );
+}
+
+TEST_F( SafetyPositionControllerTest, VelocityModeDeactivationStopsTheJoints )
+{
+  // Released interfaces keep their value, which for a velocity servo means moving
+  initController( {}, false, false, "test_robot.urdf", kVelocityMode );
+  configureController();
+  setupHardwareInterfaces( {}, "velocity" );
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  activateController();
+
+  for ( int i = 0; i < 20; ++i ) {
+    hector_test::reference( *controller_, 0 ) = 0.5;
+    ASSERT_EQ( callUpdate(), controller_interface::return_type::OK );
+  }
+  ASSERT_NEAR( hw_cmd_values_[0], 0.5, 1e-6 );
+
+  deactivateController();
+  EXPECT_NEAR( hw_cmd_values_[0], 0.0, 1e-9 );
+  EXPECT_NEAR( hw_cmd_values_[1], 0.0, 1e-9 );
+  EXPECT_NEAR( hw_cmd_values_[2], 0.0, 1e-9 );
+}
 
 int main( int argc, char **argv )
 {

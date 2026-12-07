@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace safety_position_controller
@@ -92,7 +93,7 @@ void SafetyDiagnostics::configure( std::vector<std::string> joint_names,
       for ( auto *v : { &qp.v_des, &qp.v_cmd, &qp.box_lb, &qp.box_ub, &qp.q_cmd } ) {
         v->setZero( n );
       }
-      qp.q_ref.assign( joint_names.size(), 0.0 );
+      qp.reference.assign( joint_names.size(), 0.0 );
       qp.pair_indices.assign( max_constraints, 0 );
       for ( auto *v : { &qp.pair_distances, &qp.pair_rhs, &qp.pair_velocities } ) {
         v->setZero( m );
@@ -100,10 +101,11 @@ void SafetyDiagnostics::configure( std::vector<std::string> joint_names,
     } );
     for ( auto *channel : { &js_in_, &js_out_ } ) {
       channel->handoff.reset(
-          [&]( JointStateSnapshot &js ) { js.position.assign( joint_names.size(), 0.0 ); } );
+          [&]( JointStateSnapshot &js ) { js.values.assign( joint_names.size(), 0.0 ); } );
     }
 
     debug_joint_names_ = joint_names;
+    debug_velocity_interface_ = params_.interface_type == "velocity";
     pair_names_.clear();
     const std::size_t num_pairs = checker_ ? checker_->getNumCollisionPairs() : 0;
     pair_names_.reserve( num_pairs );
@@ -172,7 +174,7 @@ void SafetyDiagnostics::captureQpDebug( const rclcpp::Time &stamp, const SafetyP
   snap.box_lb = pipeline.limiter().lastBoxLower();
   snap.box_ub = pipeline.limiter().lastBoxUpper();
   snap.q_cmd = pipeline.commandedPositions();
-  std::copy_n( processed_reference.begin(), n, snap.q_ref.begin() );
+  std::copy_n( processed_reference.begin(), n, snap.reference.begin() );
 
   const auto &pair_indices = pipeline.constraintPairIndices();
   snap.num_pairs = std::min( { static_cast<std::size_t>( qp_result.num_collision_constraints ),
@@ -193,23 +195,22 @@ void SafetyDiagnostics::captureQpDebug( const rclcpp::Time &stamp, const SafetyP
 }
 
 void SafetyDiagnostics::captureJointStateIn( const rclcpp::Time &stamp,
-                                             const std::vector<double> &positions )
-{ captureJointState( js_in_, stamp, positions ); }
+                                             const std::vector<double> &values )
+{ captureJointState( js_in_, stamp, values ); }
 
 void SafetyDiagnostics::captureJointStateOut( const rclcpp::Time &stamp,
-                                              const std::vector<double> &positions )
-{ captureJointState( js_out_, stamp, positions ); }
+                                              const std::vector<double> &values )
+{ captureJointState( js_out_, stamp, values ); }
 
 void SafetyDiagnostics::captureJointState( JointStateChannel &channel, const rclcpp::Time &stamp,
-                                           const std::vector<double> &positions )
+                                           const std::vector<double> &values )
 {
   JointStateSnapshot &snap = channel.handoff.staging();
-  if ( !debug_js_enabled_.load( std::memory_order_relaxed ) ||
-       positions.size() != snap.position.size() ) {
+  if ( !debug_js_enabled_.load( std::memory_order_relaxed ) || values.size() != snap.values.size() ) {
     return;
   }
   snap.stamp = stamp;
-  std::copy( positions.begin(), positions.end(), snap.position.begin() );
+  std::copy( values.begin(), values.end(), snap.values.begin() );
   channel.handoff.commit();
 }
 
@@ -296,7 +297,9 @@ std::optional<hector_ros_controllers_msgs::msg::SafetyQpDebug> SafetyDiagnostics
   msg.box_lb.assign( snap.box_lb.begin(), snap.box_lb.end() );
   msg.box_ub.assign( snap.box_ub.begin(), snap.box_ub.end() );
   msg.q_cmd.assign( snap.q_cmd.begin(), snap.q_cmd.end() );
-  msg.q_ref = snap.q_ref;
+  const std::vector<double> unused( snap.reference.size(), std::numeric_limits<double>::quiet_NaN() );
+  msg.q_ref = debug_velocity_interface_ ? unused : snap.reference;
+  msg.v_ref = debug_velocity_interface_ ? snap.reference : unused;
 
   const auto num_pairs = static_cast<Eigen::Index>( snap.num_pairs );
   msg.pair_names.reserve( snap.num_pairs );
@@ -327,7 +330,8 @@ SafetyDiagnostics::buildJointState( JointStateChannel &channel )
   sensor_msgs::msg::JointState msg;
   msg.header.stamp = snap->stamp;
   msg.name = debug_joint_names_;
-  msg.position = snap->position;
+  // A velocity in the position field would plot as a joint sitting at half a radian.
+  ( debug_velocity_interface_ ? msg.velocity : msg.position ) = snap->values;
   return msg;
 }
 

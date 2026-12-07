@@ -48,6 +48,13 @@ SafetyPipeline::SafetyPipeline( Config config )
     throw std::invalid_argument( "SafetyPipeline: qp.max_collision_constraints must be > 0" );
   }
 
+  if ( config_.velocity_mode ) {
+    // Without a position target these bound nothing. Zeroed here so config() shows it
+    config_.reference_leash_time = 0.0;
+    config_.tracking_leash = 0.0;
+    std::fill( config_.deviation_limits.begin(), config_.deviation_limits.end(), 0.0 );
+  }
+
   // A continuous joint's lag is only known modulo a full turn, so the divergence bound
   // has to be reachable before the wrapped lag could alias into the wrong half turn.
   if ( config_.tracking_leash > 0.0 && kDivergenceLeashFactor * config_.tracking_leash >= M_PI ) {
@@ -95,10 +102,16 @@ bool SafetyPipeline::prepare( const std::vector<double> &reference,
     vel_.setZero();
     monitor_.resetStall();
     state_valid_ = true;
+  } else if ( config_.velocity_mode ) {
+    // Follow the joint, one step ahead so the collision check sees where it is going
+    for ( std::size_t i = 0; i < n; ++i ) {
+      const auto idx = static_cast<Eigen::Index>( i );
+      cmd_[idx] = measured[i] + vel_[idx] * step;
+    }
   }
   if ( park_pending_ ) {
     monitor_.park();
-    parked_reference_ = reference_;
+    latchPark();
     park_pending_ = false;
   }
 
@@ -119,6 +132,17 @@ bool SafetyPipeline::prepare( const std::vector<double> &reference,
     } else {
       input_.q_lo[idx] = -std::numeric_limits<double>::infinity();
       input_.q_hi[idx] = std::numeric_limits<double>::infinity();
+    }
+
+    if ( config_.velocity_mode ) {
+      // The reference is the desired velocity. Limits, boxes and collisions still apply
+      const double v_max = config_.qp.v_max[idx];
+      const double v_ref =
+          std::isfinite( reference[i] ) ? std::clamp( reference[i], -v_max, v_max ) : 0.0;
+      ref_leashed_[idx] = cmd_[idx];
+      input_.v_des[idx] = v_ref;
+      wants_motion_ |= std::abs( v_ref ) > config_.stall_velocity_threshold;
+      continue;
     }
 
     double diff = 0.0;
@@ -180,6 +204,8 @@ bool SafetyPipeline::prepare( const std::vector<double> &reference,
   // ---- Parked: the latched reference is abandoned; hold until a NEW command ----
   bool resumed_from_park = false;
   if ( monitor_.parked() ) {
+    // A velocity demand is released by letting go and asking again (see isNewReference).
+    demand_released_ = demand_released_ || !demandsMotion( reference );
     if ( isNewReference( reference ) ) {
       monitor_.releasePark();
       resumed_from_park = true;
@@ -258,13 +284,16 @@ SafetyPipeline::Events SafetyPipeline::step( const CollisionObservation &obs )
   // ---- Solve, integrate, clamp ----
   const SafetyQpResult &result = limiter_->solve( input_ );
   vel_ = result.v;
-  cmd_ += vel_ * period_;
+  if ( !config_.velocity_mode ) {
+    // In velocity mode the hardware integrates and cmd_ stays the checked configuration
+    cmd_ += vel_ * period_;
+  }
 
   // ---- Stall detection: reference demands motion but the QP output is ~zero ----
   const bool moving = vel_.cwiseAbs().maxCoeff() > config_.stall_velocity_threshold;
   events.stall = monitor_.update( wants_motion_, moving, period_ );
   if ( events.stall.parked ) {
-    parked_reference_ = reference_;
+    latchPark();
   }
   return events;
 }
@@ -278,8 +307,29 @@ void SafetyPipeline::holdAll()
   }
 }
 
+void SafetyPipeline::latchPark()
+{
+  parked_reference_ = reference_;
+  demand_released_ = false;
+}
+
+bool SafetyPipeline::demandsMotion( const std::vector<double> &reference ) const
+{
+  for ( std::size_t i = 0; i < config_.joints.size(); ++i ) {
+    // Non-finite is no demand, so an inf glitch cannot release a park
+    if ( std::isfinite( reference[i] ) && std::abs( reference[i] ) > config_.park_resume_threshold ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool SafetyPipeline::isNewReference( const std::vector<double> &reference ) const
 {
+  if ( config_.velocity_mode ) {
+    // A held stick resends the abandoned demand, so only letting go and asking again counts
+    return demand_released_ && demandsMotion( reference );
+  }
   for ( std::size_t i = 0; i < config_.joints.size(); ++i ) {
     const double ref = reference[i];
     // Non-finite means "no target" (same as prepare()): an inf glitch must not count as

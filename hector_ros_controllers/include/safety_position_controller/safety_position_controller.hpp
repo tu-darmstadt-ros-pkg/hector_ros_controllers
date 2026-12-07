@@ -40,6 +40,9 @@ using CmdType = std_msgs::msg::Float64MultiArray;
  * A per-joint NaN reference means "no target": it demands zero velocity, so the joint
  * brakes to a smooth stop and holds.
  *
+ * "interface_type" selects joint positions or joint velocities. Velocity demands are
+ * consumed every cycle and expire after "velocity_command_timeout".
+ *
  * - Enforces joint position/velocity limits; continuous joints take the shortest path.
  * - Optional self-collision check via CollisionChecker (URDF + SRDF).
  * - Optional current-limit control (stiff/compliant) toggled by service.
@@ -76,8 +79,8 @@ public:
   on_activate( const rclcpp_lifecycle::State &previous_state ) override;
 
   /**
-   * @brief Deactivate controller; stops the status timer and clears the engaged E-stop.
-   * The subscriptions live for the whole controller lifetime.
+   * @brief Deactivate controller; stops the joints in velocity mode and stops the status
+   * timer. The subscriptions live for the whole controller lifetime.
    * @param previous_state lifecycle state (unused)
    * @return SUCCESS
    */
@@ -86,7 +89,7 @@ public:
 
   /**
    * @brief Request command interfaces.
-   * - Always: <joint>/position
+   * - Always: <joint>/<interface_type>
    * - Optional: <joint>/current (if current-limit control enabled)
    */
   controller_interface::InterfaceConfiguration command_interface_configuration() const override;
@@ -98,7 +101,7 @@ public:
   controller_interface::InterfaceConfiguration state_interface_configuration() const override;
 
   /**
-   * @brief Export per-joint reference interfaces (position) for chaining.
+   * @brief Export per-joint reference interfaces (of interface_type) for chaining.
    * @return the reference interfaces, which own their values
    */
   std::vector<hardware_interface::CommandInterface::SharedPtr>
@@ -144,13 +147,12 @@ private:
   bool read_current_positions();
 
   /**
-   * @brief Write per-joint position commands (non-finite entries are skipped).
-   * A handle locked by another thread is logged and left unwritten: the hardware then
-   * keeps the previous command.
+   * @brief Write per-joint commands of interface_type (non-finite entries are skipped).
+   * A handle locked by another thread is logged and left unwritten.
    * @param time time of this control cycle, for the debug echo
-   * @param commands commanded positions (size == params_.joints.size())
+   * @param commands positions or velocities (size == params_.joints.size())
    */
-  void write_position_commands( const rclcpp::Time &time, const std::vector<double> &commands );
+  void write_commands( const rclcpp::Time &time, const std::vector<double> &commands );
 
   /// Write current-limit commands (stiff/compliant) if the interfaces were claimed.
   void write_current_limits();
@@ -221,6 +223,7 @@ private:
 
   // ---- Configuration / mode ----
   std::atomic<bool> in_compliant_mode_{ false }; ///< selects compliant vs. stiff current limits
+  bool velocity_mode_{ false };                  ///< interface_type == "velocity"
 
   // ---- Safety bypass (for folded arm positions etc.) ----
   /// The whole bypass state: the steady_clock time it lapses at, in nanoseconds, or 0
@@ -268,6 +271,7 @@ private:
   // ---- Command/state buffers (aligned with params_.joints) ----
   std::vector<double> current_positions_; ///< latest measured positions
   std::vector<double> reference_values_;  ///< references of this cycle, read once from the handles
+  std::vector<double> zero_commands_;     ///< stops a velocity servo
   /// Latest measured positions of ALL joints (aligned with all_joint_names_), read once
   /// per cycle so the pipeline and the collision check see the same robot.
   std::vector<double> all_positions_;
@@ -279,7 +283,7 @@ private:
 
   // ---- Safety pipeline ----
   std::unique_ptr<SafetyPipeline> pipeline_; ///< ROS-free QP safety pipeline
-  std::vector<double> qp_cmd_std_;           ///< write buffer for write_position_commands
+  std::vector<double> qp_cmd_std_;           ///< write buffer for write_commands
 
   // ---- Diagnostics (status / qp_debug / debug joint states) ----
   std::unique_ptr<SafetyDiagnostics> diagnostics_;
@@ -297,6 +301,9 @@ private:
   // Non-chained command input
   realtime_tools::RealtimeBuffer<std::shared_ptr<CmdType>> rt_command_ptr_;
   rclcpp::Subscription<CmdType>::SharedPtr joints_command_subscriber_;
+  std::atomic<bool> command_is_fresh_{ false }; ///< a message arrived since the last cycle
+  long command_age_cycles_{ 0 };                ///< cycles since the last ~/commands message
+  long command_timeout_cycles_{ 0 };            ///< velocity_command_timeout in cycles; 0 disables
 
   // Periodic status timer
   rclcpp::TimerBase::SharedPtr status_timer_;
