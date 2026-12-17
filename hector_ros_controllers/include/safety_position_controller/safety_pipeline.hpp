@@ -27,6 +27,9 @@ void projectOntoJoints( const Eigen::VectorXd &gradient, const std::vector<int> 
  * Owns the desired velocity + reference leash, the position-limit, per-joint deviation
  * and tracking-leash boxes, collision damper constraint assembly, the QP solve
  * (SafetyQpLimiter), integration and the stall/park state machine.
+ *
+ * With Config::velocity_mode the reference is a velocity demand the hardware integrates,
+ * and the position-only bounds are dropped.
  * Reports events instead of logging; the caller (controller) translates them.
  *
  * Per-cycle protocol (the collision check must run at the commanded configuration,
@@ -62,12 +65,15 @@ public:
     double tracking_leash{ 0.5 };
     double bypass_limit_tolerance{ 0.0 };    ///< position-limit extension (fraction of range)
     double stall_velocity_threshold{ 0.01 }; ///< |v| below this counts as not moving
-    double park_resume_threshold{ 0.01 };    ///< reference change that counts as new command
+    /// Reference change [rad], or demand [rad/s] in velocity mode, that releases a park
+    double park_resume_threshold{ 0.01 };
     /// If true, a joint whose desired velocity stays below hold_velocity_threshold is
     /// pinned: the QP may not recruit it to flow around or push out of a collision, so
     /// a resting limb is never swept aside by a collision it did not cause.
     bool hold_unrequested{ false };
     double hold_velocity_threshold{ 0.01 }; ///< |v_des| below this counts as "not requested"
+    /// The reference is a velocity demand. Drops the leashes and deviation_limits.
+    bool velocity_mode{ false };
     StallParkMonitor::Params stall_park;
   };
 
@@ -100,7 +106,7 @@ public:
    */
   explicit SafetyPipeline( Config config );
 
-  /// Rebase to the measured state and park on the next prepare() (E-stop, state-read
+  /// Rebase to the measured state and park on the next prepare() (state-read
   /// failures): the reference in effect at that moment is abandoned, so nothing moves
   /// until a new one arrives.
   void invalidate()
@@ -109,12 +115,15 @@ public:
     park_pending_ = true;
   }
 
+  /// The caller wrote zero velocity itself, so the next cycle accelerates from a stop.
+  void noteCommandedStop() { vel_.setZero(); }
+
   /**
    * @brief Phase 1: rebase if invalidated, clamp the reference to the position limits,
    * desired velocity toward the (leashed) reference, position-limit, deviation and
    * tracking-leash boxes, park hold/resume.
    * @param reference raw reference per joint (non-finite entries demand zero velocity);
-   * for continuous joints the shortest path to the target is taken
+   * velocities in velocity mode; continuous position targets take the shortest path
    * @param measured measured positions per joint
    * @param bypass_active relaxes position limits and drops the deviation boxes
    * @param period time this cycle covers [s]: the QP's step, the integration and the
@@ -126,7 +135,7 @@ public:
                 bool bypass_active, double period );
 
   /// Current commanded configuration: evaluate the collision check here after prepare();
-  /// after step() these are the positions to write to the hardware.
+  /// after step() these are the positions to write (velocity() in velocity mode).
   const Eigen::VectorXd &commandedPositions() const { return cmd_; }
 
   /**
@@ -158,8 +167,14 @@ public:
   const Config &config() const { return config_; }
 
 private:
-  /// True if the reference differs from the one latched at park time (a new command).
+  /// True if the reference is a new command that releases the park.
   bool isNewReference( const std::vector<double> &reference ) const;
+
+  /// True if any raw reference demand exceeds park_resume_threshold.
+  bool demandsMotion( const std::vector<double> &reference ) const;
+
+  /// Latch this cycle's reference as the abandoned one (park).
+  void latchPark();
 
   /// Hold every joint (used where step() zeroes the demand after prepare() ran).
   void holdAll();
@@ -177,10 +192,11 @@ private:
   bool wants_motion_{ false };
   double period_{ 0.0 }; ///< this cycle's step [s]; 0 = no time passed
   bool measurement_diverged_{ false };
-  Eigen::VectorXd cmd_;         ///< commanded positions (integration state)
-  Eigen::VectorXd vel_;         ///< commanded velocities
-  Eigen::VectorXd ref_leashed_; ///< leashed reference targets (deviation is measured
-                                ///< against these, so lag cannot blow the budget)
+  bool demand_released_{ false }; ///< the demand was let go since the park
+  Eigen::VectorXd cmd_;           ///< commanded positions (integration state)
+  Eigen::VectorXd vel_;           ///< commanded velocities
+  Eigen::VectorXd ref_leashed_;   ///< leashed reference targets (deviation is measured
+                                  ///< against these, so lag cannot blow the budget)
   SafetyQpInput input_;
   Eigen::VectorXd normal_;               ///< projected gradient of the candidate being assembled
   std::vector<double> reference_;        ///< this cycle's reference (park latch source)

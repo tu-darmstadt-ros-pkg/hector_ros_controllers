@@ -67,6 +67,9 @@ controller_interface::CallbackReturn SafetyPositionController::on_init()
         } );
   }
 
+  // Read-only, cached to keep string comparisons out of the cycle
+  velocity_mode_ = params_.interface_type == "velocity";
+
   if ( params_.check_self_collisions ) {
     collision_checker_ = std::make_unique<CollisionChecker>( node, params_.collision_padding,
                                                              params_.collision_cache_epsilon );
@@ -130,8 +133,11 @@ controller_interface::CallbackReturn SafetyPositionController::on_init()
 
   // Non-chained command subscriber (RT buffer)
   joints_command_subscriber_ = node->create_subscription<CmdType>(
-      "~/commands", rclcpp::SystemDefaultsQoS(),
-      [this]( const CmdType::SharedPtr msg ) { rt_command_ptr_.writeFromNonRT( msg ); } );
+      "~/commands", rclcpp::SystemDefaultsQoS(), [this]( const CmdType::SharedPtr msg ) {
+        rt_command_ptr_.writeFromNonRT( msg );
+        // The buffer replays its last message, velocity mode ages it out from here
+        command_is_fresh_.store( true, std::memory_order_relaxed );
+      } );
 
   return controller_interface::CallbackReturn::SUCCESS;
 }
@@ -193,6 +199,7 @@ SafetyPositionController::on_configure( const rclcpp_lifecycle::State & )
   reference_values_.assign( n, std::numeric_limits<double>::quiet_NaN() );
   joint_index_.assign( n, -1 );
   current_positions_.assign( n, std::numeric_limits<double>::quiet_NaN() );
+  zero_commands_.assign( n, 0.0 );
   all_positions_.assign( all_joint_names_.size(), std::numeric_limits<double>::quiet_NaN() );
 
   if ( !gather_joint_indices() ) {
@@ -322,7 +329,7 @@ SafetyPositionController::on_activate( const rclcpp_lifecycle::State & )
   // check order of command interfaces
   // TODO: if this fails use command interface reordering function or indexing as for state interfaces
   for ( size_t i = 0; i < params_.joints.size(); ++i ) {
-    if ( command_interfaces_[i].get_name() != params_.joints[i] + "/position" ) {
+    if ( command_interfaces_[i].get_name() != params_.joints[i] + "/" + params_.interface_type ) {
       RCLCPP_ERROR( get_node()->get_logger(), "Command interfaces are not in the expected order." );
       return controller_interface::CallbackReturn::ERROR;
     }
@@ -336,6 +343,8 @@ SafetyPositionController::on_activate( const rclcpp_lifecycle::State & )
 
   // drop commands received while inactive
   rt_command_ptr_ = realtime_tools::RealtimeBuffer<std::shared_ptr<CmdType>>( nullptr );
+  command_is_fresh_.store( false, std::memory_order_relaxed );
+  command_age_ = rclcpp::Duration( 0, 0 );
   state_read_failure_time_ = 0.0;
   park_on_recovery_pending_ = false;
   last_manipulability_ = 0.0;
@@ -361,6 +370,17 @@ SafetyPositionController::on_activate( const rclcpp_lifecycle::State & )
 controller_interface::CallbackReturn
 SafetyPositionController::on_deactivate( const rclcpp_lifecycle::State & )
 {
+  // A velocity left in the released interfaces keeps the joint moving
+  // hcm neutralizes them too. Off the control thread, so it may wait for the handle
+  if ( velocity_mode_ ) {
+    for ( size_t i = 0; i < params_.joints.size() && i < command_interfaces_.size(); ++i ) {
+      if ( !command_interfaces_[i].set_value( 0.0, std::numeric_limits<unsigned int>::max() ) ) {
+        RCLCPP_ERROR( get_node()->get_logger(),
+                      "Could not write zero velocity to '%s' on deactivation.",
+                      params_.joints[i].c_str() );
+      }
+    }
+  }
   status_timer_.reset();
   diagnostics_->stopDebugPublishing();
   event_timer_.reset();
@@ -377,7 +397,9 @@ SafetyPositionController::command_interface_configuration() const
 {
   controller_interface::InterfaceConfiguration conf;
   conf.type = controller_interface::interface_configuration_type::INDIVIDUAL;
-  for ( const auto &j : params_.joints ) { conf.names.emplace_back( j + "/position" ); }
+  for ( const auto &j : params_.joints ) {
+    conf.names.emplace_back( j + "/" + params_.interface_type );
+  }
   if ( params_.set_current_limits ) {
     for ( const auto &j : params_.joints ) { conf.names.emplace_back( j + "/max_current" ); }
   }
@@ -405,14 +427,14 @@ SafetyPositionController::on_export_reference_interfaces_list()
   for ( size_t i = 0; i < n; ++i ) {
     const std::string resource_name = controller_name + "/" + params_.joints[i];
     refs.push_back( std::make_shared<hardware_interface::CommandInterface>(
-        resource_name, hardware_interface::HW_IF_POSITION ) );
+        resource_name, params_.interface_type ) );
   }
   return refs;
 }
 
 controller_interface::return_type
 SafetyPositionController::update_reference_from_subscribers( const rclcpp::Time &,
-                                                             const rclcpp::Duration & )
+                                                             const rclcpp::Duration &period )
 {
   // In chained mode, references come from upstream controller
   if ( is_in_chained_mode() ) {
@@ -439,12 +461,31 @@ SafetyPositionController::update_reference_from_subscribers( const rclcpp::Time 
     return controller_interface::return_type::OK;
   }
 
+  if ( velocity_mode_ ) {
+    // A lapsed message leaves the consumed references at NaN, so the joints brake
+    if ( command_is_fresh_.exchange( false, std::memory_order_relaxed ) ) {
+      command_age_ = rclcpp::Duration( 0, 0 );
+    } else if ( params_.velocity_command_timeout > 0.0 ) {
+      // Checked before the period is added, so the demand counts for at least one cycle
+      if ( command_age_ >= rclcpp::Duration::from_seconds( params_.velocity_command_timeout ) ) {
+        RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(),
+                              throttle_logging_msg,
+                              "No velocity command for %.2f s; braking to a stop.",
+                              params_.velocity_command_timeout );
+        return controller_interface::return_type::OK;
+      }
+      if ( period > rclcpp::Duration( 0, 0 ) ) {
+        command_age_ += period;
+      }
+    }
+  }
+
   if ( const auto busy =
            hector_ros_controllers::write_references( ordered_exported_reference_interfaces_, data );
        busy > 0 ) {
     RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(), throttle_logging_msg,
-                          "%zu reference interfaces were busy; they keep their previous target",
-                          busy );
+                          "%zu reference interfaces were busy; they keep their previous %s", busy,
+                          velocity_mode_ ? "value, which is no demand" : "target" );
   }
   return controller_interface::return_type::OK;
 }
@@ -458,7 +499,9 @@ SafetyPositionController::update_and_write_commands( const rclcpp::Time &time,
            ordered_exported_reference_interfaces_, reference_values_ );
        busy > 0 ) {
     RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(), throttle_logging_msg,
-                          "%zu reference interfaces were busy; keeping their last target", busy );
+                          "%zu reference interfaces were busy; %s", busy,
+                          velocity_mode_ ? "no demand from them this cycle"
+                                         : "keeping their last target" );
   }
   // Debug: incoming joint states
   diagnostics_->captureJointStateIn( time, reference_values_ );
@@ -470,8 +513,12 @@ SafetyPositionController::update_and_write_commands( const rclcpp::Time &time,
   bool status_event = expire_bypass();
 
   if ( !read_current_positions() ) {
-    // A handle is locked by another thread (async hardware). Skipping the cycle leaves
-    // the previous position command in place, which is what re-writing it would do.
+    // Busy or non-finite state. A skipped cycle holds a position servo, but a velocity
+    // servo must be stopped and the pipeline must accelerate from that stop.
+    if ( velocity_mode_ ) {
+      write_commands( time, zero_commands_ );
+      pipeline_->noteCommandedStop();
+    }
     // The safety state is unobservable, so this counts toward the same watchdog as a
     // failed collision-state read below.
     note_state_unobservable( period );
@@ -497,6 +544,19 @@ SafetyPositionController::update_and_write_commands( const rclcpp::Time &time,
   if ( status_event ) {
     // Publishing allocates, so the event timer publishes it
     status_event_pending_.store( true );
+  }
+
+  // Consume velocity demands so a silent upstream brakes on the next cycle
+  if ( velocity_mode_ ) {
+    std::fill( reference_values_.begin(), reference_values_.end(),
+               std::numeric_limits<double>::quiet_NaN() );
+    if ( const auto busy =
+             hector_ros_controllers::clear_references( ordered_exported_reference_interfaces_ );
+         busy > 0 ) {
+      RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(), throttle_logging_msg,
+                            "%zu velocity references were busy; their demand lasts one more cycle",
+                            busy );
+    }
   }
   return controller_interface::return_type::OK;
 }
@@ -574,14 +634,17 @@ bool SafetyPositionController::read_current_positions()
   return true;
 }
 
-void SafetyPositionController::write_position_commands( const rclcpp::Time &time,
-                                                        const std::vector<double> &commands )
+void SafetyPositionController::write_commands( const rclcpp::Time &time,
+                                               const std::vector<double> &commands )
 {
+  if ( command_interfaces_.size() < params_.joints.size() ) {
+    return; // called outside an activation that claimed them
+  }
   for ( size_t i = 0; i < params_.joints.size(); ++i ) {
     if ( std::isfinite( commands[i] ) && !command_interfaces_[i].set_value( commands[i] ) ) {
       RCLCPP_WARN_THROTTLE( get_node()->get_logger(), *get_node()->get_clock(), throttle_logging_msg,
-                            "Position command interface of '%s' is busy; command not written.",
-                            params_.joints[i].c_str() );
+                            "The %s command interface of '%s' is busy; command not written.",
+                            params_.interface_type.c_str(), params_.joints[i].c_str() );
     }
   }
   diagnostics_->captureJointStateOut( time, commands );
@@ -623,6 +686,7 @@ bool SafetyPositionController::setup_pipeline_on_activate()
   cfg.park_resume_threshold = params_.park_resume_reference_threshold;
   cfg.stall_park.stall_timeout = params_.qp_stall_timeout;
   cfg.stall_park.park_timeout = params_.stall_park_timeout;
+  cfg.velocity_mode = velocity_mode_;
 
   // Tunneling check: if one full-speed step can cross the whole braking zone, the damper
   // may be skipped over between two collision checks. Comparing the joint step [rad]
@@ -736,9 +800,9 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
   }
 
   // ---- Write ----
-  const auto &qp_cmd = pipeline_->commandedPositions();
-  for ( size_t i = 0; i < n; ++i ) { qp_cmd_std_[i] = qp_cmd[static_cast<Eigen::Index>( i )]; }
-  write_position_commands( time, qp_cmd_std_ );
+  const auto &qp_out = velocity_mode_ ? pipeline_->velocity() : pipeline_->commandedPositions();
+  for ( size_t i = 0; i < n; ++i ) { qp_cmd_std_[i] = qp_out[static_cast<Eigen::Index>( i )]; }
+  write_commands( time, qp_cmd_std_ );
 
   // RViz markers, colored by whether the motion moves each pair apart. Only after a
   // real check: the visualizer draws the checker's latched state, which would otherwise
@@ -820,13 +884,13 @@ bool SafetyPositionController::wait_for_srdf()
 void SafetyPositionController::log_parameters() const
 {
   RCLCPP_INFO( get_node()->get_logger(),
-               "SafetyPositionController config: joints=%zu, collisions=%s, broadphase=%s, "
-               "padding=%.4f, safety_zone=%.4f, cache_eps=%.1e, debug_viz=%s, "
+               "SafetyPositionController config: interface=%s, joints=%zu, collisions=%s, "
+               "broadphase=%s, padding=%.4f, safety_zone=%.4f, cache_eps=%.1e, debug_viz=%s, "
                "publish_distances=%s, hold_unrequested=%s",
-               params_.joints.size(), params_.check_self_collisions ? "ON" : "OFF",
-               params_.use_broadphase ? "ON" : "OFF", params_.collision_padding,
-               params_.collision_safety_zone, params_.collision_cache_epsilon,
-               params_.debug_visualize_collisions ? "ON" : "OFF",
+               params_.interface_type.c_str(), params_.joints.size(),
+               params_.check_self_collisions ? "ON" : "OFF", params_.use_broadphase ? "ON" : "OFF",
+               params_.collision_padding, params_.collision_safety_zone,
+               params_.collision_cache_epsilon, params_.debug_visualize_collisions ? "ON" : "OFF",
                params_.publish_collision_distances ? "ON" : "OFF",
                params_.hold_unrequested_joints ? "ON" : "OFF" );
   RCLCPP_INFO( get_node()->get_logger(),

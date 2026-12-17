@@ -108,8 +108,8 @@ public:
                        const std::vector<double> &processed_reference );
 
   /// Capture the incoming references / outgoing commands if enabled. Control thread.
-  void captureJointStateIn( const rclcpp::Time &stamp, const std::vector<double> &positions );
-  void captureJointStateOut( const rclcpp::Time &stamp, const std::vector<double> &positions );
+  void captureJointStateIn( const rclcpp::Time &stamp, const std::vector<double> &values );
+  void captureJointStateOut( const rclcpp::Time &stamp, const std::vector<double> &values );
 
   /// Publish what was captured since the last call, markers included. Non-realtime.
   void publishDebug();
@@ -135,7 +135,7 @@ private:
   struct QpDebugSnapshot {
     rclcpp::Time stamp{ int64_t{ 0 }, RCL_ROS_TIME };
     Eigen::VectorXd v_des, v_cmd, box_lb, box_ub, q_cmd;
-    std::vector<double> q_ref;
+    std::vector<double> reference;
     std::size_t num_pairs{ 0 };
     std::vector<std::size_t> pair_indices;
     Eigen::VectorXd pair_distances, pair_rhs, pair_velocities;
@@ -149,7 +149,7 @@ private:
 
   struct JointStateSnapshot {
     rclcpp::Time stamp{ int64_t{ 0 }, RCL_ROS_TIME };
-    std::vector<double> position;
+    std::vector<double> values;
   };
 
   struct JointStateChannel {
@@ -158,7 +158,7 @@ private:
   };
 
   void captureJointState( JointStateChannel &channel, const rclcpp::Time &stamp,
-                          const std::vector<double> &positions );
+                          const std::vector<double> &values );
   /// Joint @p joint if the reference drives it but it does not move.
   std::optional<BlockedJoint> blockedJoint( const SafetyPipeline &pipeline, std::size_t joint ) const;
   /// Log one event. Requires debug_mutex_ for the names.
@@ -214,6 +214,7 @@ private:
   /// Written by configure(), read by publishDebug() while it builds.
   std::mutex debug_mutex_;
   std::vector<std::string> debug_joint_names_;
+  bool debug_velocity_interface_{ false };
   std::vector<std::string> pair_names_; ///< "a<->b" per collision pair index
 
   realtime_tools::LockFreeSPSCQueue<Event, 64> events_;
