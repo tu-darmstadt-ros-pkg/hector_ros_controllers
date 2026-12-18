@@ -1024,9 +1024,8 @@ TEST( SafetyPipeline, VelocityModeHeadOnBlockStallsAndParks )
   EXPECT_NEAR( pipeline.velocity()[0], 0.0, 1e-9 );
 }
 
-TEST( SafetyPipeline, VelocityModeParkReleasesOnlyAfterTheDemandPassedThroughZero )
+TEST( SafetyPipeline, VelocityModeParkHoldsTheSameDemandAndReleasesAfterLettingGo )
 {
-  // Releasing on a changed value would resume the moment a held stick wobbled
   Pipeline pipeline( makeVelocityConfig( 1 ) );
   std::vector<double> measured{ 0.0 };
 
@@ -1035,8 +1034,7 @@ TEST( SafetyPipeline, VelocityModeParkReleasesOnlyAfterTheDemandPassedThroughZer
   ASSERT_TRUE( pipeline.parked() );
 
   for ( int i = 0; i < 50; ++i ) {
-    const double held = 0.5 + ( i % 2 ? 0.1 : -0.1 ); // a hand on the stick
-    EXPECT_FALSE( pipeline.prepare( { held }, measured, false, kDt ) ) << "cycle " << i;
+    EXPECT_FALSE( pipeline.prepare( { 0.5 }, measured, false, kDt ) ) << "cycle " << i;
     pipeline.step( {} );
     ASSERT_NEAR( pipeline.velocity()[0], 0.0, 1e-9 ) << "cycle " << i;
   }
@@ -1049,6 +1047,22 @@ TEST( SafetyPipeline, VelocityModeParkReleasesOnlyAfterTheDemandPassedThroughZer
   EXPECT_FALSE( pipeline.parked() );
   for ( int i = 0; i < 100; ++i ) { velocityCycle( pipeline, { 0.5 }, measured ); }
   EXPECT_NEAR( pipeline.velocity()[0], 0.5, 1e-6 );
+}
+
+TEST( SafetyPipeline, VelocityModeChangedDemandReleasesAPark )
+{
+  // A position controller upstream never lets go, its demand changes when its target moves
+  Pipeline pipeline( makeVelocityConfig( 2 ) );
+  std::vector<double> measured{ 0.0, 0.0 };
+
+  pipeline.invalidate();
+  velocityCycle( pipeline, { 0.5, 0.2 }, measured );
+  ASSERT_TRUE( pipeline.parked() );
+
+  EXPECT_TRUE( pipeline.prepare( { 0.5, 0.3 }, measured, false, kDt ) )
+      << "a changed demand on any joint is a new request";
+  pipeline.step( {} );
+  EXPECT_FALSE( pipeline.parked() );
 }
 
 TEST( SafetyPipeline, VelocityModeNonFiniteDemandDoesNotReleaseAPark )

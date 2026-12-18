@@ -204,7 +204,7 @@ bool SafetyPipeline::prepare( const std::vector<double> &reference,
   // ---- Parked: the latched reference is abandoned; hold until a NEW command ----
   bool resumed_from_park = false;
   if ( monitor_.parked() ) {
-    // A velocity demand is released by letting go and asking again (see isNewReference).
+    // A velocity demand is released by a changed demand or by letting go and asking again.
     demand_released_ = demand_released_ || !demandsMotion( reference );
     if ( isNewReference( reference ) ) {
       monitor_.releasePark();
@@ -331,8 +331,21 @@ bool SafetyPipeline::demandsMotion( const std::vector<double> &reference ) const
 bool SafetyPipeline::isNewReference( const std::vector<double> &reference ) const
 {
   if ( config_.velocity_mode ) {
-    // A held stick resends the abandoned demand, so only letting go and asking again counts
-    return demand_released_ && demandsMotion( reference );
+    if ( !demandsMotion( reference ) ) {
+      return false;
+    }
+    if ( demand_released_ ) {
+      return true;
+    }
+    // A position controller upstream never lets go, a changed demand is its new request
+    for ( std::size_t i = 0; i < config_.joints.size(); ++i ) {
+      const double parked = std::isfinite( parked_reference_[i] ) ? parked_reference_[i] : 0.0;
+      if ( std::isfinite( reference[i] ) &&
+           std::abs( reference[i] - parked ) > config_.park_resume_threshold ) {
+        return true;
+      }
+    }
+    return false;
   }
   for ( std::size_t i = 0; i < config_.joints.size(); ++i ) {
     const double ref = reference[i];

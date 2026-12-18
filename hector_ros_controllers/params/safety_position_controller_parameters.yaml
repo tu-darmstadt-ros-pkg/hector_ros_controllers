@@ -234,10 +234,10 @@ safety_position_controller:
     description: >
       What counts as the new command that releases a parked limb. In position mode: a
       per-joint reference change in [rad] relative to the reference latched at park time.
-      In velocity mode a demand cannot be compared to a target, since a held stick keeps
-      sending the abandoned one; the limb is released by letting go and asking again, and
-      this is the demand magnitude in [rad/s] that separates the two. Below it the stick
-      reads as released, above it as asking.
+      In velocity mode, in [rad/s]: a demand above it on any joint releases the limb when
+      it differs from the demand latched at park time by more than it, or when all demands
+      fell below it since the park (a stick let go and pushed again). An unchanged demand
+      stays abandoned.
     validation:
       bounds<>: [0.0001, 10.0]
 
