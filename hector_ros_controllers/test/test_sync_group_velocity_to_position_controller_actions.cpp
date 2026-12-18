@@ -3,6 +3,7 @@
 #include <rtest/action_server_mock.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 using VelToPosController =
@@ -54,9 +55,10 @@ protected:
     rtest::StaticMocksRegistry::instance().reset();
   }
 
-  void initController( const std::vector<std::string> &sync_groups )
+  void initController( const std::vector<std::string> &sync_groups,
+                       const std::string &urdf_file = "test_robot.urdf" )
   {
-    const auto urdf = hector_test::loadUrdfFile( "test_robot.urdf" );
+    const auto urdf = hector_test::loadUrdfFile( urdf_file );
 
     controller_interface::ControllerInterfaceParams params;
     params.controller_name = "test_vel_to_pos_actions";
@@ -383,6 +385,93 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_AllGroups_HappyPath )
   ASSERT_EQ( captured_result->synced_positions.size(), 2u );
   EXPECT_NEAR( captured_result->synced_positions[0], 0.2, 1e-6 );
   EXPECT_NEAR( captured_result->synced_positions[1], 0.6, 1e-6 );
+}
+
+// A continuous flipper one turn ahead drives to the nearest upright instead of unwinding.
+TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_ContinuousJointTakesTheShortestTurn )
+{
+  joints_ = { "flipper_l_joint", "flipper_r_joint" };
+  initController( { "g_a", "g_b" }, "test_flippers.urdf" );
+  configureController();
+  setupHardwareInterfaces();
+  setPosition( 0, 2.0 * M_PI + 0.1 );
+  activateController();
+
+  auto server_mock = rtest::experimental::findActionServer<DriveFlipperGroupAction>(
+      controller_->get_node(), "~/drive_flipper_group" );
+  ASSERT_TRUE( server_mock );
+
+  auto goal = std::make_shared<DriveFlipperGroupAction::Goal>();
+  goal->group_name = "g_a";
+  goal->target_position = 0.2;
+  goal->max_velocity = 5.0;
+  goal->max_acceleration = 20.0;
+
+  auto mock_goal_handle = rtest::experimental::createMockGoalHandle<DriveFlipperGroupAction>( goal );
+  ON_CALL( *mock_goal_handle, is_canceling() ).WillByDefault( Return( false ) );
+  EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
+  EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) ).Times( ::testing::AnyNumber() );
+  std::shared_ptr<DriveFlipperGroupAction::Result> captured_result;
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+
+  rclcpp_action::GoalUUID uuid{};
+  ASSERT_EQ( server_mock->goal_callback( uuid, goal ),
+             rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE );
+  controller_->handle_drive_accepted( mock_goal_handle );
+
+  tickWithMonitorPump( 60 );
+  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+
+  ASSERT_TRUE( captured_result ) << "succeed() was never called";
+  EXPECT_NEAR( hw_cmd_values_[0], 2.0 * M_PI + 0.2, 1e-6 );
+}
+
+// Sync brings continuous flippers to the same physical angle the short way, one may stay a turn
+// ahead in joint space.
+TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_ContinuousJointsMeetTheShortWay )
+{
+  joints_ = { "flipper_l_joint", "flipper_r_joint" };
+  initController( { "g_a", "g_a" }, "test_flippers.urdf" );
+  configureController();
+  setupHardwareInterfaces();
+  setPosition( 0, 0.1 );
+  setPosition( 1, 2.0 * M_PI + 0.3 );
+  activateController();
+
+  auto server_mock = rtest::experimental::findActionServer<SyncFlipperGroupAction>(
+      controller_->get_node(), "~/sync_flipper_group" );
+  ASSERT_TRUE( server_mock );
+
+  auto goal = std::make_shared<SyncFlipperGroupAction::Goal>();
+  goal->max_velocity = 5.0;
+  goal->max_acceleration = 20.0;
+
+  auto mock_goal_handle = rtest::experimental::createMockGoalHandle<SyncFlipperGroupAction>( goal );
+  ON_CALL( *mock_goal_handle, is_canceling() ).WillByDefault( Return( false ) );
+  EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
+  std::vector<double> feedback_errors;
+  EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) )
+      .Times( ::testing::AnyNumber() )
+      .WillRepeatedly(
+          [&]( auto feedback ) { feedback_errors.push_back( feedback->max_position_error ); } );
+  std::shared_ptr<SyncFlipperGroupAction::Result> captured_result;
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+
+  rclcpp_action::GoalUUID uuid{};
+  ASSERT_EQ( server_mock->goal_callback( uuid, goal ),
+             rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE );
+  controller_->handle_sync_accepted( mock_goal_handle );
+
+  tickWithMonitorPump( 80 );
+  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+
+  ASSERT_TRUE( captured_result ) << "succeed() was never called";
+  ASSERT_EQ( captured_result->synced_positions.size(), 1u );
+  EXPECT_NEAR( captured_result->synced_positions[0], 0.2, 1e-6 );
+  EXPECT_NEAR( hw_cmd_values_[0], 0.2, 1e-6 );
+  EXPECT_NEAR( hw_cmd_values_[1], 2.0 * M_PI + 0.2, 1e-6 );
+  ASSERT_FALSE( feedback_errors.empty() );
+  for ( double error : feedback_errors ) { EXPECT_LE( error, 0.1 + 1e-6 ); }
 }
 
 // Subset: explicit group_names = ["g_a"] only syncs g_a; g_b is not driven.

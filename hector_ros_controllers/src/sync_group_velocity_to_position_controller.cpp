@@ -116,6 +116,7 @@ controller_interface::CallbackReturn SyncGroupVelocityToPositionController::read
   // Initialize limits to NaN (= no limit) by default
   joint_lower_limits_.assign( joints_.size(), std::numeric_limits<double>::quiet_NaN() );
   joint_upper_limits_.assign( joints_.size(), std::numeric_limits<double>::quiet_NaN() );
+  joint_continuous_.assign( joints_.size(), false );
 
   kp_ = params_.kp;
   kd_ = params_.kd;
@@ -179,6 +180,7 @@ void SyncGroupVelocityToPositionController::parse_joint_limits_from_urdf()
     }
 
     if ( urdf_joint->type == urdf::Joint::CONTINUOUS ) {
+      joint_continuous_[i] = true;
       RCLCPP_DEBUG( get_node()->get_logger(), "Joint '%s' is continuous, no position limits",
                     joints_[i].c_str() );
       continue;

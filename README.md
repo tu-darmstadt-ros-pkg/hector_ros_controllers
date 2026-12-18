@@ -208,11 +208,13 @@ Converts **velocity references** into **position commands** for joint hardware. 
     * Works in both chained and standalone modes.
 * **Drive flipper group action** (`~/drive_flipper_group`):
     * Drives all joints in a synchronous group to a target position using trapezoidal velocity profiles.
+    * A continuous joint takes the shortest turn to the target angle instead of unwinding to the absolute joint value.
     * Configurable target position, max velocity, and max acceleration per goal (defaults to `upright_position`, `max_velocity`, `max_acceleration` parameters).
     * **Immediately cancelled** when a non-zero velocity command arrives for any joint in the group.
     * Goals targeting a group that is already running another goal are **rejected** at goal acceptance — clients must cancel the in-flight goal first.
 * **Sync flipper group action** (`~/sync_flipper_group`):
     * Drives each joint in the requested groups to the average position of its group.
+    * Continuous joints meet at the same physical angle the short way, so a joint may stay whole turns apart in joint space.
     * Supports syncing **multiple groups simultaneously** in a single action call. Empty `group_names` = sync all groups.
     * Uses per-joint trapezoidal profiles (each joint may travel a different distance).
     * **Immediately cancelled** when a non-zero velocity command arrives for any joint in a synced group.

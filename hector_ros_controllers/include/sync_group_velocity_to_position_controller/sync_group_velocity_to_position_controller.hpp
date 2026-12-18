@@ -222,6 +222,7 @@ private:
   // Per-joint position limits (NaN if no limits apply, e.g. continuous joints)
   std::vector<double> joint_lower_limits_;
   std::vector<double> joint_upper_limits_;
+  std::vector<bool> joint_continuous_;
 
   // Group action infrastructure
   std::unordered_map<std::string, size_t> group_index_map_; ///< group name -> index in group_actions_
@@ -265,6 +266,9 @@ private:
   std::string start_group_action( const std::string &group_name,
                                   const std::vector<double> &target_positions_per_joint,
                                   double max_vel, double max_accel );
+
+  /// The target itself, or for a continuous joint its turn equivalent nearest to from.
+  double nearest_target( size_t joint_idx, double from, double target ) const;
 
   /// Cancel all actions for the given group indices via RT buffer.
   void cancel_group_actions( const std::vector<size_t> &group_indices );
