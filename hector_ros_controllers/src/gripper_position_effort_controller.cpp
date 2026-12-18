@@ -501,6 +501,10 @@ GripperPositionEffortController::update( const rclcpp::Time &time, const rclcpp:
     velocity_cached_valid_ = false;
     break;
   case InputSource::VelocityTopic:
+    // Anchoring a zero at the measured position would release the grasp the hardware still holds
+    if ( std::isnan( target_.position ) && pending_vel->data == 0.0 ) {
+      break;
+    }
     preempt_active_goal( "preempted by velocity_command topic" );
     last_velocity_msg_time_ = time;
     velocity_cached_valid_ = true;

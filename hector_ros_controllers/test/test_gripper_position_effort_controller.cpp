@@ -335,6 +335,25 @@ TEST_F( GripperPositionEffortControllerTest, ActivationKeepsTheHardwaresGoal )
   EXPECT_DOUBLE_EQ( cmdPos(), 0.4 );
 }
 
+// The gamepad sends a zero gripper velocity with every arm twist
+TEST_F( GripperPositionEffortControllerTest, ZeroVelocityAfterActivationKeepsTheHardwaresGoal )
+{
+  initController();
+  configureController();
+  setupHardwareInterfaces();
+  setPosition( 0.3 );
+  hw_cmd_values_[0] = 0.25;
+  hw_cmd_values_[1] = 0.7;
+  activateController();
+
+  for ( int i = 0; i < 5; ++i ) {
+    injectVelocityCommand( 0.0 );
+    callUpdate( i * kPeriodSec );
+  }
+  EXPECT_DOUBLE_EQ( cmdPos(), 0.25 ) << "a zero velocity released the grasp";
+  EXPECT_DOUBLE_EQ( cmdEffort(), 0.7 );
+}
+
 // A position state locked by another thread at activation is no reason to drive to 0
 TEST_F( GripperPositionEffortControllerTest, ABusyStateAtActivationCommandsNothing )
 {
