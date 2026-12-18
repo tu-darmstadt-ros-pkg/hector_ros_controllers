@@ -61,8 +61,9 @@ std::string SyncGroupVelocityToPositionController::start_group_action(
         TrapezoidalProfile::compute( start, target_positions_per_joint[i], max_vel, max_accel ) );
   }
 
-  group_action_states_[group_idx].store( GroupActionState::EXECUTING );
+  // Command first: a cycle that sees EXECUTING must not run the previous goal's command
   rt_group_action_cmds_[group_idx].writeFromNonRT( cmd );
+  group_action_states_[group_idx].store( GroupActionState::EXECUTING );
   return {};
 }
 
