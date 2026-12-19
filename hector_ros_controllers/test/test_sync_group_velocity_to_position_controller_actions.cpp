@@ -164,20 +164,23 @@ class ResultCapture
 public:
   auto store()
   {
-    return
-        [this]( std::shared_ptr<typename Action::Result> result ) { promise_.set_value( result ); };
+    // Shared so a late result after a timed out wait does not hit a destroyed promise
+    return [promise = promise_]( std::shared_ptr<typename Action::Result> result ) {
+      promise->set_value( result );
+    };
   }
 
   std::shared_ptr<typename Action::Result> wait()
   {
-    auto future = promise_.get_future();
+    auto future = promise_->get_future();
     if ( future.wait_for( std::chrono::seconds( 2 ) ) != std::future_status::ready )
       return nullptr;
     return future.get();
   }
 
 private:
-  std::promise<std::shared_ptr<typename Action::Result>> promise_;
+  std::shared_ptr<std::promise<std::shared_ptr<typename Action::Result>>> promise_ =
+      std::make_shared<std::promise<std::shared_ptr<typename Action::Result>>>();
 };
 
 // ============================================================================
