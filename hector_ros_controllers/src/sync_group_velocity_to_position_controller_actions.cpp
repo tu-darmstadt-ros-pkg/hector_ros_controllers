@@ -71,7 +71,7 @@ std::string SyncGroupVelocityToPositionController::start_group_action(
   }
   cmd.target_position = cmd.joint_profiles.front().target_position; // for feedback
 
-  // Command first: a cycle that sees EXECUTING must not run the previous goal's command
+  // Written before EXECUTING so a cycle never runs the previous goal's command
   rt_group_action_cmds_[group_idx].writeFromNonRT( cmd );
   group_action_states_[group_idx].store( GroupActionState::EXECUTING );
   return {};
@@ -115,8 +115,8 @@ void SyncGroupVelocityToPositionController::monitor_group_actions(
         all_done = false;
       }
 
-      // Compute progress
-      const auto *cmd_ptr = rt_group_action_cmds_[gi].readFromRT();
+      // A second readFromRT caller could make the update loop's try_lock fail and run the previous command
+      const auto *cmd_ptr = rt_group_action_cmds_[gi].readFromNonRT();
       if ( cmd_ptr && cmd_ptr->active && !cmd_ptr->joint_profiles.empty() ) {
         const double elapsed = ( get_node()->now() - cmd_ptr->start_time ).seconds();
         double max_total = 0.0;
