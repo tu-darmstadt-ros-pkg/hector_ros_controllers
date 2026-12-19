@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <future>
 #include <thread>
 
 using VelToPosController =
@@ -156,6 +157,29 @@ using ::testing::_;
 using ::testing::Return;
 using ::testing::SaveArg;
 
+// Hands the result from the monitor thread to the test thread
+template<typename Action>
+class ResultCapture
+{
+public:
+  auto store()
+  {
+    return
+        [this]( std::shared_ptr<typename Action::Result> result ) { promise_.set_value( result ); };
+  }
+
+  std::shared_ptr<typename Action::Result> wait()
+  {
+    auto future = promise_.get_future();
+    if ( future.wait_for( std::chrono::seconds( 2 ) ) != std::future_status::ready )
+      return nullptr;
+    return future.get();
+  }
+
+private:
+  std::promise<std::shared_ptr<typename Action::Result>> promise_;
+};
+
 // ============================================================================
 // DriveFlipperGroup tests
 // ============================================================================
@@ -239,8 +263,8 @@ TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_HappyPath )
   EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
   EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) ).Times( ::testing::AnyNumber() );
 
-  std::shared_ptr<DriveFlipperGroupAction::Result> captured_result;
-  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+  ResultCapture<DriveFlipperGroupAction> result;
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( result.store() );
   EXPECT_CALL( *mock_goal_handle, abort( _ ) ).Times( 0 );
   EXPECT_CALL( *mock_goal_handle, canceled( _ ) ).Times( 0 );
 
@@ -256,8 +280,7 @@ TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_HappyPath )
   // Tick generously past completion + monitor poll interval (50ms = 5 cycles).
   tickWithMonitorPump( 60 );
 
-  // Allow the monitor thread one more poll iteration to call succeed().
-  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+  const auto captured_result = result.wait();
 
   ASSERT_TRUE( captured_result ) << "succeed() was never called";
   EXPECT_TRUE( captured_result->success );
@@ -289,8 +312,8 @@ TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_CancelledByVelocityComma
   EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
   EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) ).Times( ::testing::AnyNumber() );
 
-  std::shared_ptr<DriveFlipperGroupAction::Result> captured_result;
-  EXPECT_CALL( *mock_goal_handle, abort( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+  ResultCapture<DriveFlipperGroupAction> result;
+  EXPECT_CALL( *mock_goal_handle, abort( _ ) ).Times( 1 ).WillOnce( result.store() );
   EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 0 );
 
   rclcpp_action::GoalUUID uuid{};
@@ -303,7 +326,7 @@ TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_CancelledByVelocityComma
   hector_test::reference( *controller_, 0 ) = 0.5;
   tickWithMonitorPump( 30 );
 
-  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+  const auto captured_result = result.wait();
 
   ASSERT_TRUE( captured_result ) << "abort() was never called";
   EXPECT_FALSE( captured_result->success );
@@ -364,8 +387,8 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_AllGroups_HappyPath )
   EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
   EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) ).Times( ::testing::AnyNumber() );
 
-  std::shared_ptr<SyncFlipperGroupAction::Result> captured_result;
-  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+  ResultCapture<SyncFlipperGroupAction> result;
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( result.store() );
 
   rclcpp_action::GoalUUID uuid{};
   ASSERT_EQ( server_mock->goal_callback( uuid, goal ),
@@ -376,7 +399,7 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_AllGroups_HappyPath )
   // to 0.2 — both joints move 0.2). With max_vel=5, max_accel=20: triangular profile,
   // total ~0.2s = 20 cycles. Tick generously.
   tickWithMonitorPump( 80 );
-  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+  const auto captured_result = result.wait();
 
   ASSERT_TRUE( captured_result ) << "succeed() was never called";
   EXPECT_TRUE( captured_result->success );
@@ -411,8 +434,8 @@ TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_ContinuousJointTakesTheS
   ON_CALL( *mock_goal_handle, is_canceling() ).WillByDefault( Return( false ) );
   EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
   EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) ).Times( ::testing::AnyNumber() );
-  std::shared_ptr<DriveFlipperGroupAction::Result> captured_result;
-  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+  ResultCapture<DriveFlipperGroupAction> result;
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( result.store() );
 
   rclcpp_action::GoalUUID uuid{};
   ASSERT_EQ( server_mock->goal_callback( uuid, goal ),
@@ -420,7 +443,7 @@ TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_ContinuousJointTakesTheS
   controller_->handle_drive_accepted( mock_goal_handle );
 
   tickWithMonitorPump( 60 );
-  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+  const auto captured_result = result.wait();
 
   ASSERT_TRUE( captured_result ) << "succeed() was never called";
   EXPECT_NEAR( hw_cmd_values_[0], 2.0 * M_PI + 0.2, 1e-6 );
@@ -454,8 +477,8 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_ContinuousJointsMeetTheSh
       .Times( ::testing::AnyNumber() )
       .WillRepeatedly(
           [&]( auto feedback ) { feedback_errors.push_back( feedback->max_position_error ); } );
-  std::shared_ptr<SyncFlipperGroupAction::Result> captured_result;
-  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+  ResultCapture<SyncFlipperGroupAction> result;
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( result.store() );
 
   rclcpp_action::GoalUUID uuid{};
   ASSERT_EQ( server_mock->goal_callback( uuid, goal ),
@@ -463,7 +486,7 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_ContinuousJointsMeetTheSh
   controller_->handle_sync_accepted( mock_goal_handle );
 
   tickWithMonitorPump( 80 );
-  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+  const auto captured_result = result.wait();
 
   ASSERT_TRUE( captured_result ) << "succeed() was never called";
   ASSERT_EQ( captured_result->synced_positions.size(), 1u );
@@ -501,8 +524,8 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_PerGroupSubset )
   EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
   EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) ).Times( ::testing::AnyNumber() );
 
-  std::shared_ptr<SyncFlipperGroupAction::Result> captured_result;
-  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( SaveArg<0>( &captured_result ) );
+  ResultCapture<SyncFlipperGroupAction> result;
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 1 ).WillOnce( result.store() );
 
   rclcpp_action::GoalUUID uuid{};
   ASSERT_EQ( server_mock->goal_callback( uuid, goal ),
@@ -510,7 +533,7 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_PerGroupSubset )
   controller_->handle_sync_accepted( mock_goal_handle );
 
   tickWithMonitorPump( 80 );
-  std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+  const auto captured_result = result.wait();
 
   ASSERT_TRUE( captured_result );
   EXPECT_TRUE( captured_result->success );
