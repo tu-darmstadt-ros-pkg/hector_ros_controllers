@@ -2564,6 +2564,8 @@ thread_local bool counting = false;
 thread_local long count = 0;
 } // namespace allocation_counter
 
+// The sanitizer runtimes own malloc, there the counts stay zero
+#if !defined( __SANITIZE_ADDRESS__ ) && !defined( __SANITIZE_THREAD__ )
 extern "C" {
 void *__libc_malloc( size_t );
 void *__libc_calloc( size_t, size_t );
@@ -2597,6 +2599,7 @@ void *aligned_alloc( size_t align, size_t size )
   return __libc_memalign( align, size );
 }
 }
+#endif
 
 class SafetyPositionControllerAllocationTest
     : public SafetyPositionControllerTest,
