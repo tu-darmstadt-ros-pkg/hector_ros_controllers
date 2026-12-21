@@ -1065,6 +1065,22 @@ TEST( SafetyPipeline, VelocityModeChangedDemandReleasesAPark )
   EXPECT_FALSE( pipeline.parked() );
 }
 
+TEST( SafetyPipeline, VelocityModeChangeAboveTheSpeedLimitKeepsAPark )
+{
+  Pipeline pipeline( makeVelocityConfig( 1 ) );
+  std::vector<double> measured{ 0.0 };
+
+  pipeline.invalidate();
+  velocityCycle( pipeline, { 2.0 * kVMax }, measured );
+  ASSERT_TRUE( pipeline.parked() );
+
+  EXPECT_FALSE( pipeline.prepare( { 3.0 * kVMax }, measured, false, kDt ) )
+      << "both demands command the speed limit";
+  pipeline.step( {} );
+  EXPECT_TRUE( pipeline.parked() );
+  EXPECT_TRUE( pipeline.prepare( { 0.5 * kVMax }, measured, false, kDt ) );
+}
+
 TEST( SafetyPipeline, VelocityModeNonFiniteDemandDoesNotReleaseAPark )
 {
   Pipeline pipeline( makeVelocityConfig( 1 ) );

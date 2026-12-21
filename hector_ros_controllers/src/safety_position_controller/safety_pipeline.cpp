@@ -337,11 +337,15 @@ bool SafetyPipeline::isNewReference( const std::vector<double> &reference ) cons
     if ( demand_released_ ) {
       return true;
     }
-    // A position controller upstream never lets go, a changed demand is its new request
+    // A position controller upstream never lets go, a changed demand is its new request.
+    // Compared as commanded, since a change beyond the speed limit asks for the same motion.
     for ( std::size_t i = 0; i < config_.joints.size(); ++i ) {
-      const double parked = std::isfinite( parked_reference_[i] ) ? parked_reference_[i] : 0.0;
-      if ( std::isfinite( reference[i] ) &&
-           std::abs( reference[i] - parked ) > config_.park_resume_threshold ) {
+      const double v_max = config_.qp.v_max[static_cast<Eigen::Index>( i )];
+      const double parked = std::isfinite( parked_reference_[i] )
+                                ? std::clamp( parked_reference_[i], -v_max, v_max )
+                                : 0.0;
+      if ( std::isfinite( reference[i] ) && std::abs( std::clamp( reference[i], -v_max, v_max ) -
+                                                      parked ) > config_.park_resume_threshold ) {
         return true;
       }
     }
