@@ -870,6 +870,22 @@ TEST_F( GripperPositionEffortLifecycleTest, CancelLeavesTheHoldToUpdate )
   EXPECT_NEAR( cmdEffort(), 1.0, 1e-9 );
 }
 
+// A velocity cached before the goal must not resume after the cancel hold
+TEST_F( GripperPositionEffortLifecycleTest, CancelHoldStopsACachedVelocity )
+{
+  initAndActivateWithActionServer();
+  setPosition( 0.3 );
+  injectVelocityCommand( 0.5 );
+  callUpdate( 0.0 );
+  ASSERT_GT( cmdPos(), 0.3 );
+
+  auto gh = acceptGoal( 0.8, 2.0 );
+  cancelGoal( gh );
+  callUpdate( 0.01 );
+  callUpdate( 0.02 );
+  EXPECT_NEAR( cmdPos(), 0.3, 1e-9 ) << "the cached velocity kept integrating";
+}
+
 // Run under ThreadSanitizer, a cancel must not race with a running update loop
 TEST_F( GripperPositionEffortLifecycleTest, CancelDuringRunningUpdatesHolds )
 {

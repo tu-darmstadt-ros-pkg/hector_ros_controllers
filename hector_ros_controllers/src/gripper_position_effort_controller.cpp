@@ -308,9 +308,9 @@ GripperPositionEffortController::cancel_callback( std::shared_ptr<GoalHandle> go
     return rclcpp_action::CancelResponse::REJECT;
   }
   RCLCPP_INFO( get_node()->get_logger(), "Cancelling active GripperCommand goal" );
-  hold_requested_.store( true );
-  // Discard any queued action command so update() can't apply it after the cancel.
+  // Cleared before the hold request, so an update between the two cannot apply the action after the hold
   clear_pending_action_command();
+  hold_requested_.store( true );
   auto res = std::make_shared<GripperCommandAction::Result>();
   active_goal->setCanceled( res );
   // rclcpp_action marks the goal canceling only after this returns, so the goal timer delivers it
@@ -425,6 +425,7 @@ GripperPositionEffortController::update( const rclcpp::Time &time, const rclcpp:
 
   if ( hold_requested_.exchange( false ) ) {
     set_hold_position();
+    velocity_cached_valid_ = false;
   }
 
   // ----- Input arbitration: true last-writer-wins by sequence number -----
