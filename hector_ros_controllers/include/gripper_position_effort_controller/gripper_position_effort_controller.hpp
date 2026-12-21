@@ -118,6 +118,8 @@ private:
 
   // Active target written to hardware each cycle
   Command target_;
+  // Set by a cancel, update() applies the hold since it alone writes target_
+  std::atomic<bool> hold_requested_{ false };
 
   // Action server
   rclcpp_action::Server<GripperCommandAction>::SharedPtr action_server_;

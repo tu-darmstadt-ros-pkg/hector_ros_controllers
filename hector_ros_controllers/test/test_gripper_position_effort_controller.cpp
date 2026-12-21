@@ -1,12 +1,14 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <ament_index_cpp/get_package_share_directory.hpp>
@@ -352,6 +354,23 @@ TEST_F( GripperPositionEffortControllerTest, ZeroVelocityAfterActivationKeepsThe
   }
   EXPECT_DOUBLE_EQ( cmdPos(), 0.25 ) << "a zero velocity released the grasp";
   EXPECT_DOUBLE_EQ( cmdEffort(), 0.7 );
+}
+
+// The ignored zero must not outrank an action that arrived in the same cycle
+TEST_F( GripperPositionEffortControllerTest, ZeroVelocityAfterActivationDoesNotSwallowAnAction )
+{
+  initController();
+  configureController();
+  setupHardwareInterfaces();
+  setPosition( 0.3 );
+  hw_cmd_values_[0] = 0.25;
+  activateController();
+
+  injectActionCommand( 0.5, 2.0 );
+  injectVelocityCommand( 0.0 );
+  callUpdate( 0.0 );
+  EXPECT_NEAR( cmdPos(), 0.5, 1e-9 ) << "the zero velocity discarded the action";
+  EXPECT_NEAR( cmdEffort(), 2.0, 1e-9 );
 }
 
 // A position state locked by another thread at activation is no reason to drive to 0
@@ -831,6 +850,48 @@ TEST_F( GripperPositionEffortLifecycleTest, CancelBeforeUpdateDoesNotMoveGripper
       << "Cancelled goal still drove the gripper to the goal position";
   // Effort should fall back to default_max_effort (set_hold_position was called)
   EXPECT_NEAR( cmdEffort(), 1.0, 1e-9 );
+}
+
+// The cancel runs on the action thread, so the hold must be applied by update()
+TEST_F( GripperPositionEffortLifecycleTest, CancelLeavesTheHoldToUpdate )
+{
+  initAndActivateWithActionServer();
+  setPosition( 0.0 );
+  auto gh = acceptGoal( 0.8, 2.0 );
+  callUpdate( 0.0 );
+  ASSERT_NEAR( cmdPos(), 0.8, 1e-9 );
+
+  setPosition( 0.3 );
+  cancelGoal( gh );
+  EXPECT_NEAR( controller_->target_.position, 0.8, 1e-9 ) << "the cancel wrote the RT target";
+
+  callUpdate( 0.01 );
+  EXPECT_NEAR( cmdPos(), 0.3, 1e-9 );
+  EXPECT_NEAR( cmdEffort(), 1.0, 1e-9 );
+}
+
+// Run under ThreadSanitizer, a cancel must not race with a running update loop
+TEST_F( GripperPositionEffortLifecycleTest, CancelDuringRunningUpdatesHolds )
+{
+  initAndActivateWithActionServer();
+  setPosition( 0.3 );
+
+  std::atomic<bool> stop{ false };
+  // A fixed time keeps the stall timeout from ending the goal before the cancel
+  std::thread rt( [&]() {
+    while ( !stop.load() ) {
+      callUpdate( 0.0 );
+      std::this_thread::sleep_for( std::chrono::microseconds( 200 ) );
+    }
+  } );
+  auto gh = acceptGoal( 0.8, 2.0 );
+  std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+  cancelGoal( gh );
+  std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+  stop.store( true );
+  rt.join();
+
+  EXPECT_NEAR( cmdPos(), 0.3, 1e-9 );
 }
 
 // rclcpp_action moves a goal to canceling only after cancel_callback returns, and canceled() is

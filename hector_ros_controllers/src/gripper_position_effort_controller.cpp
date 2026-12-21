@@ -219,6 +219,7 @@ GripperPositionEffortController::on_activate( const rclcpp_lifecycle::State & )
   // The measured position as a goal would release it.
   target_.position = std::numeric_limits<double>::quiet_NaN();
   target_.max_effort = params_.default_max_effort;
+  hold_requested_.store( false );
 
   // Reset action / topic state
   store_goal_slot( rt_active_goal_, nullptr );
@@ -307,7 +308,7 @@ GripperPositionEffortController::cancel_callback( std::shared_ptr<GoalHandle> go
     return rclcpp_action::CancelResponse::REJECT;
   }
   RCLCPP_INFO( get_node()->get_logger(), "Cancelling active GripperCommand goal" );
-  set_hold_position();
+  hold_requested_.store( true );
   // Discard any queued action command so update() can't apply it after the cancel.
   clear_pending_action_command();
   auto res = std::make_shared<GripperCommandAction::Result>();
@@ -422,6 +423,10 @@ GripperPositionEffortController::update( const rclcpp::Time &time, const rclcpp:
   const double current_velocity = velocity_state_interface_->get().get_optional().value_or( 0.0 );
   const double current_effort = effort_state_interface_->get().get_optional().value_or( 0.0 );
 
+  if ( hold_requested_.exchange( false ) ) {
+    set_hold_position();
+  }
+
   // ----- Input arbitration: true last-writer-wins by sequence number -----
   // Snapshot per-source sequences. Pre-validate so malformed inputs can't win or preempt
   // an active action goal; all snapshotted sources are consumed regardless of validity.
@@ -462,7 +467,10 @@ GripperPositionEffortController::update( const rclcpp::Time &time, const rclcpp:
     winner = InputSource::PositionTopic;
     winning_seq = pos_seq;
   }
-  if ( vel_valid && vel_seq > winning_seq ) {
+  // A zero before the first target would anchor at the measured position and release the grasp
+  const bool vel_effective =
+      vel_valid && !( std::isnan( target_.position ) && pending_vel->data == 0.0 );
+  if ( vel_effective && vel_seq > winning_seq ) {
     winner = InputSource::VelocityTopic;
     winning_seq = vel_seq;
   }
@@ -501,10 +509,6 @@ GripperPositionEffortController::update( const rclcpp::Time &time, const rclcpp:
     velocity_cached_valid_ = false;
     break;
   case InputSource::VelocityTopic:
-    // Anchoring a zero at the measured position would release the grasp the hardware still holds
-    if ( std::isnan( target_.position ) && pending_vel->data == 0.0 ) {
-      break;
-    }
     preempt_active_goal( "preempted by velocity_command topic" );
     last_velocity_msg_time_ = time;
     velocity_cached_valid_ = true;
