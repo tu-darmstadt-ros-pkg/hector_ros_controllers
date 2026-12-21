@@ -141,6 +141,7 @@ controller_interface::CallbackReturn SyncGroupVelocityToPositionController::read
   std::sort( group_names_.begin(), group_names_.end() );
   for ( size_t i = 0; i < group_names_.size(); ++i ) { group_index_map_[group_names_[i]] = i; }
   rt_group_action_cmds_.resize( group_names_.size() );
+  monitor_group_action_cmds_.resize( group_names_.size() );
   group_action_states_ = std::vector<std::atomic<GroupActionState>>( group_names_.size() );
   for ( auto &state : group_action_states_ ) { state.store( GroupActionState::IDLE ); }
   group_last_rt_state_.assign( group_names_.size(), GroupActionState::IDLE );

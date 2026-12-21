@@ -41,7 +41,7 @@ std::string SyncGroupVelocityToPositionController::start_group_action(
   // an in-flight goal's RT command/state. Without this, a second client could
   // silently hijack the first goal and the first monitor thread would report
   // success for the wrong motion.
-  if ( group_action_states_[group_idx].load() == GroupActionState::EXECUTING ) {
+  if ( group_action_states_[group_idx].load() != GroupActionState::IDLE ) {
     return "Group '" + group_name + "' is already executing";
   }
 
@@ -71,6 +71,7 @@ std::string SyncGroupVelocityToPositionController::start_group_action(
   }
   cmd.target_position = cmd.joint_profiles.front().target_position; // for feedback
 
+  monitor_group_action_cmds_[group_idx] = cmd;
   // Written before EXECUTING so a cycle never runs the previous goal's command
   rt_group_action_cmds_[group_idx].writeFromNonRT( cmd );
   group_action_states_[group_idx].store( GroupActionState::EXECUTING );
@@ -115,12 +116,11 @@ void SyncGroupVelocityToPositionController::monitor_group_actions(
         all_done = false;
       }
 
-      // A second readFromRT caller could make the update loop's try_lock fail and run the previous command
-      const auto *cmd_ptr = rt_group_action_cmds_[gi].readFromNonRT();
-      if ( cmd_ptr && cmd_ptr->active && !cmd_ptr->joint_profiles.empty() ) {
-        const double elapsed = ( get_node()->now() - cmd_ptr->start_time ).seconds();
+      const auto &cmd = monitor_group_action_cmds_[gi];
+      if ( cmd.active && !cmd.joint_profiles.empty() ) {
+        const double elapsed = ( get_node()->now() - cmd.start_time ).seconds();
         double max_total = 0.0;
-        for ( const auto &prof : cmd_ptr->joint_profiles ) {
+        for ( const auto &prof : cmd.joint_profiles ) {
           max_total = std::max( max_total, prof.total_time );
         }
         const double progress = ( max_total > 0.0 ) ? std::min( elapsed / max_total, 1.0 ) : 1.0;
@@ -166,10 +166,16 @@ rclcpp_action::GoalResponse SyncGroupVelocityToPositionController::handle_drive_
                  goal->group_name.c_str() );
     return rclcpp_action::GoalResponse::REJECT;
   }
+  if ( !std::isfinite( goal->target_position ) || !std::isfinite( goal->max_velocity ) ||
+       !std::isfinite( goal->max_acceleration ) ) {
+    RCLCPP_WARN( get_node()->get_logger(), "DriveFlipperGroup: rejecting non-finite goal values" );
+    return rclcpp_action::GoalResponse::REJECT;
+  }
   // Refuse to overlap an in-flight goal. The client must cancel the current
   // goal first; otherwise we'd silently hijack it and the first goal handle
-  // would later receive a misleading result.
-  if ( group_action_states_[group_index_it->second].load() == GroupActionState::EXECUTING ) {
+  // would later receive a misleading result. A finished group stays reserved
+  // until its monitor has released it to IDLE.
+  if ( group_action_states_[group_index_it->second].load() != GroupActionState::IDLE ) {
     RCLCPP_WARN( get_node()->get_logger(),
                  "DriveFlipperGroup: group '%s' already executing; rejecting overlapping goal",
                  goal->group_name.c_str() );
@@ -268,6 +274,10 @@ rclcpp_action::GoalResponse SyncGroupVelocityToPositionController::handle_sync_g
     const rclcpp_action::GoalUUID & /*uuid*/,
     std::shared_ptr<const SyncFlipperGroupAction::Goal> goal )
 {
+  if ( !std::isfinite( goal->max_velocity ) || !std::isfinite( goal->max_acceleration ) ) {
+    RCLCPP_WARN( get_node()->get_logger(), "SyncFlipperGroup: rejecting non-finite goal values" );
+    return rclcpp_action::GoalResponse::REJECT;
+  }
   const auto &names = goal->group_names;
   if ( names.empty() ) {
     if ( group_names_.empty() ) {
@@ -289,7 +299,7 @@ rclcpp_action::GoalResponse SyncGroupVelocityToPositionController::handle_sync_g
   for ( const auto &name : check_names ) {
     const auto it = group_index_map_.find( name );
     if ( it != group_index_map_.end() &&
-         group_action_states_[it->second].load() == GroupActionState::EXECUTING ) {
+         group_action_states_[it->second].load() != GroupActionState::IDLE ) {
       RCLCPP_WARN( get_node()->get_logger(),
                    "SyncFlipperGroup: group '%s' already executing; rejecting overlapping goal",
                    name.c_str() );

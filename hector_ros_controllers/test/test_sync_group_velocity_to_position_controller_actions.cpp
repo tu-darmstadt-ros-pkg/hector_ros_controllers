@@ -10,6 +10,7 @@
 using VelToPosController =
     sync_group_velocity_to_position_controller::SyncGroupVelocityToPositionController;
 using GroupActionState = sync_group_velocity_to_position_controller::GroupActionState;
+using TrapezoidalProfile = sync_group_velocity_to_position_controller::TrapezoidalProfile;
 using DriveFlipperGroupAction = hector_ros_controllers_msgs::action::DriveFlipperGroup;
 using SyncFlipperGroupAction = hector_ros_controllers_msgs::action::SyncFlipperGroup;
 
@@ -658,6 +659,127 @@ TEST_F( VelToPosControllerActionTest, SyncFlipperGroup_RejectsWhenAnyTargetGroup
              rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE );
 
   controller_->group_action_states_[g_b_idx].store( GroupActionState::IDLE );
+}
+
+// A finished group stays owned by its action until the monitor releases it, else the old
+// monitor would reset the new goal to IDLE and report it done without moving
+TEST_F( VelToPosControllerActionTest, Goals_RejectedOnAFinishedGroupNotYetReleased )
+{
+  initController( { "g_a", "g_a", "g_b" } );
+  configureController();
+  setupHardwareInterfaces();
+  activateController();
+
+  auto drive_mock = rtest::experimental::findActionServer<DriveFlipperGroupAction>(
+      controller_->get_node(), "~/drive_flipper_group" );
+  auto sync_mock = rtest::experimental::findActionServer<SyncFlipperGroupAction>(
+      controller_->get_node(), "~/sync_flipper_group" );
+  ASSERT_TRUE( drive_mock );
+  ASSERT_TRUE( sync_mock );
+
+  const size_t g_a_idx = controller_->group_index_map_["g_a"];
+  auto drive_goal = std::make_shared<DriveFlipperGroupAction::Goal>();
+  drive_goal->group_name = "g_a";
+  drive_goal->target_position = 0.5;
+  auto sync_goal = std::make_shared<SyncFlipperGroupAction::Goal>();
+  sync_goal->group_names = { "g_a" };
+  rclcpp_action::GoalUUID uuid{};
+
+  for ( const auto state : { GroupActionState::COMPLETED, GroupActionState::CANCELLED } ) {
+    controller_->group_action_states_[g_a_idx].store( state );
+    EXPECT_EQ( drive_mock->goal_callback( uuid, drive_goal ), rclcpp_action::GoalResponse::REJECT );
+    EXPECT_EQ( sync_mock->goal_callback( uuid, sync_goal ), rclcpp_action::GoalResponse::REJECT );
+    EXPECT_FALSE( controller_->start_group_action( "g_a", { 0.5, 0.5 }, 1.0, 1.0 ).empty() );
+  }
+
+  controller_->group_action_states_[g_a_idx].store( GroupActionState::IDLE );
+  EXPECT_EQ( drive_mock->goal_callback( uuid, drive_goal ),
+             rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE );
+}
+
+// NaN passes the "<= 0 means default" checks and would reach the command interfaces
+TEST_F( VelToPosControllerActionTest, Goals_RejectNonFiniteValues )
+{
+  initController( { "g_a", "g_a", "g_b" } );
+  configureController();
+  setupHardwareInterfaces();
+  activateController();
+
+  auto drive_mock = rtest::experimental::findActionServer<DriveFlipperGroupAction>(
+      controller_->get_node(), "~/drive_flipper_group" );
+  auto sync_mock = rtest::experimental::findActionServer<SyncFlipperGroupAction>(
+      controller_->get_node(), "~/sync_flipper_group" );
+  ASSERT_TRUE( drive_mock );
+  ASSERT_TRUE( sync_mock );
+  rclcpp_action::GoalUUID uuid{};
+
+  for ( const double bad :
+        { std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() } ) {
+    for ( int field = 0; field < 3; ++field ) {
+      auto goal = std::make_shared<DriveFlipperGroupAction::Goal>();
+      goal->group_name = "g_a";
+      goal->target_position = field == 0 ? bad : 0.5;
+      goal->max_velocity = field == 1 ? bad : 1.0;
+      goal->max_acceleration = field == 2 ? bad : 1.0;
+      EXPECT_EQ( drive_mock->goal_callback( uuid, goal ), rclcpp_action::GoalResponse::REJECT )
+          << "drive field " << field << " value " << bad;
+    }
+    for ( int field = 0; field < 2; ++field ) {
+      auto goal = std::make_shared<SyncFlipperGroupAction::Goal>();
+      goal->max_velocity = field == 0 ? bad : 1.0;
+      goal->max_acceleration = field == 1 ? bad : 1.0;
+      EXPECT_EQ( sync_mock->goal_callback( uuid, goal ), rclcpp_action::GoalResponse::REJECT )
+          << "sync field " << field << " value " << bad;
+    }
+  }
+}
+
+// The monitor must not read the RT buffer, a second reader can make the update loop run a stale
+// command. A stale command placed in the buffer therefore must not show in the feedback.
+TEST_F( VelToPosControllerActionTest, DriveFlipperGroup_MonitorDoesNotReadTheRtBuffer )
+{
+  initController( { "g_a", "g_a", "g_b" } );
+  configureController();
+  setupHardwareInterfaces();
+  activateController();
+
+  auto goal = std::make_shared<DriveFlipperGroupAction::Goal>();
+  goal->group_name = "g_a";
+  goal->target_position = 1.0;
+  goal->max_velocity = 0.5;
+  goal->max_acceleration = 1.0;
+  auto mock_goal_handle = rtest::experimental::createMockGoalHandle<DriveFlipperGroupAction>( goal );
+
+  std::atomic<bool> canceling{ false };
+  std::atomic<double> last_progress{ -1.0 };
+  ON_CALL( *mock_goal_handle, is_canceling() ).WillByDefault( [&]() { return canceling.load(); } );
+  EXPECT_CALL( *mock_goal_handle, is_canceling() ).Times( ::testing::AnyNumber() );
+  EXPECT_CALL( *mock_goal_handle, publish_feedback( _ ) )
+      .Times( ::testing::AnyNumber() )
+      .WillRepeatedly( [&]( std::shared_ptr<DriveFlipperGroupAction::Feedback> feedback ) {
+        last_progress.store( feedback->progress );
+      } );
+  ResultCapture<DriveFlipperGroupAction> result;
+  EXPECT_CALL( *mock_goal_handle, canceled( _ ) ).Times( 1 ).WillOnce( result.store() );
+  EXPECT_CALL( *mock_goal_handle, succeed( _ ) ).Times( 0 );
+
+  const size_t g_a_idx = controller_->group_index_map_["g_a"];
+  auto stale = *controller_->rt_group_action_cmds_[g_a_idx].readFromNonRT();
+  stale.active = true;
+  stale.joint_profiles = { TrapezoidalProfile::compute( 0.0, 0.1, 1.0, 1.0 ),
+                           TrapezoidalProfile::compute( 0.0, 0.1, 1.0, 1.0 ) };
+  stale.start_time = controller_->get_node()->now() - rclcpp::Duration::from_seconds( 100.0 );
+
+  controller_->handle_drive_accepted( mock_goal_handle );
+  controller_->rt_group_action_cmds_[g_a_idx].writeFromNonRT( stale );
+  last_progress.store( -1.0 );
+  std::this_thread::sleep_for( std::chrono::milliseconds( 200 ) );
+
+  const double progress = last_progress.load();
+  canceling.store( true );
+  ASSERT_TRUE( result.wait() ) << "canceled() was never called";
+  EXPECT_GE( progress, 0.0 ) << "no feedback was published";
+  EXPECT_LT( progress, 0.5 ) << "feedback followed the stale buffer command";
 }
 
 // ============================================================================

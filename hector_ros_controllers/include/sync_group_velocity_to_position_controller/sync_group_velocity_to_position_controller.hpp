@@ -228,6 +228,9 @@ private:
   std::unordered_map<std::string, size_t> group_index_map_; ///< group name -> index in group_actions_
   std::vector<std::string> group_names_;                    ///< ordered group names
   std::vector<realtime_tools::RealtimeBuffer<GroupActionCommand>> rt_group_action_cmds_;
+  // The monitor's copy, since a second reader of the RT buffer can make the update loop read a stale command.
+  // Written before the monitor starts and while the group is IDLE, so only the owning monitor reads it.
+  std::vector<GroupActionCommand> monitor_group_action_cmds_;
   std::vector<std::atomic<GroupActionState>> group_action_states_;
 
   // Previous-tick RT-observed action state, per group. Lets RT tell its own
