@@ -52,6 +52,7 @@ public:
     int direction{ 0 };              ///< sign of the desired motion
     std::size_t pair_index{ kNone }; ///< most opposing collision pair, kNone for bounds
     double pair_distance{ 0.0 };     ///< [m]
+    double pair_padding{ 0.0 };      ///< [m]
     double gradient{ 0.0 };          ///< the pair's distance gradient along the joint
   };
 
@@ -67,7 +68,8 @@ public:
       BlockedDirection
     };
     Type type;
-    double min_distance{ 0.0 };      ///< [m]
+    double min_distance{ 0.0 };      ///< of the pair closest to its padding [m]
+    double padding{ 0.0 };           ///< that pair's padding [m]
     double stall_time{ 0.0 };        ///< [s]
     std::size_t pair_index{ kNone }; ///< closest pair of a contact
     std::size_t num_pairs{ 0 };      ///< pairs within the padding at contact start
@@ -98,7 +100,8 @@ public:
   /// publishStatus() later in the same cycle reports this cycle; blocking is bounded by
   /// a reader's snapshot copy under a priority-inheritance mutex.
   void updateSnapshot( const SafetyPipeline *pipeline, double min_distance,
-                       std::size_t num_pairs_in_safety_zone, double manipulability );
+                       double min_distance_padding, std::size_t num_pairs_in_safety_zone,
+                       double manipulability );
 
   /// Publish ~/status (latched) from the latest snapshot; callable from any thread.
   void publishStatus( const StatusFlags &flags );
@@ -125,7 +128,8 @@ public:
 
   /// Record a Stalled or Parked event named after the joint pushed back hardest, plus a
   /// BlockedDirection event per blocked joint. Control thread, does not allocate.
-  void recordStall( Event::Type type, const SafetyPipeline &pipeline, double min_distance );
+  void recordStall( Event::Type type, const SafetyPipeline &pipeline, double min_distance,
+                    double padding );
 
   /// Log the recorded events. Non-realtime, callable from any thread.
   void logEvents();
@@ -175,6 +179,7 @@ private:
   /// thread; see updateSnapshot() for the synchronization contract.
   struct StatusSnapshot {
     double min_distance{ std::numeric_limits<double>::max() };
+    double min_distance_padding{ 0.0 };
     double manipulability{ 0.0 };
     uint32_t num_pairs_in_safety_zone{ 0 };
     bool qp_solved{ false };

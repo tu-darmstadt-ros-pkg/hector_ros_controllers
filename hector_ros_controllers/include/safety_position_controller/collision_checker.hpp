@@ -24,18 +24,26 @@
 
 /// Result of a collision query: collision flag + minimum clearance.
 struct CollisionResult {
-  bool in_collision{ false }; ///< true if any pair distance <= padding
+  bool in_collision{ false }; ///< true if any pair distance <= its padding
   double min_distance{ std::numeric_limits<double>::max() }; ///< global minimum pairwise distance [m]
+  double min_distance_padding{ 0.0 }; ///< padding of the pair at min_distance [m]
   std::size_t min_distance_pair_index{
-      std::numeric_limits<std::size_t>::max() }; ///< index of the pair attaining min_distance; SIZE_MAX if none
+      std::numeric_limits<std::size_t>::max() }; ///< index of the pair at min_distance, SIZE_MAX if none
+  /// Smallest distance beyond a pair's own padding [m], negative inside it
+  double min_clearance{ std::numeric_limits<double>::max() };
+  double min_clearance_padding{ 0.0 }; ///< padding of the pair at min_clearance [m]
+  std::size_t min_clearance_pair_index{
+      std::numeric_limits<std::size_t>::max() }; ///< index of the pair at min_clearance, SIZE_MAX if none
 
   /// Per-pair info for pairs within the safety zone (only populated when gradient computation requested).
   struct PairInfo {
     std::size_t pair_index;   ///< index into geom_model_.collisionPairs
     double distance;          ///< pairwise distance [m]; -inf if it could not be determined
+    double padding;           ///< distance the pair keeps [m]
     Eigen::VectorXd gradient; ///< dd/dv (size model_.nv): positive = moving apart; NaN if undefined
   };
-  std::vector<PairInfo> safety_zone_pairs; ///< pairs with distance < safety_zone_threshold
+  /// Pairs with distance < safety_zone_threshold, closest to their padding first
+  std::vector<PairInfo> safety_zone_pairs;
 };
 
 /// Self-collision checker using Pinocchio + coal; optional RViz debug markers.
@@ -164,6 +172,19 @@ public:
   void updateCollisionPadding( double collision_padding );
 
   /**
+   * @brief Give every collision pair between two links its own, smaller padding.
+   * A pair padding above the collision padding acts as the collision padding.
+   * Call after initFromXml.
+   * @return number of collision pairs between the two links; 0 if none is checked
+   */
+  std::size_t setLinkPairPadding( const std::string &link_a, const std::string &link_b,
+                                  double padding );
+  void clearLinkPairPaddings();
+
+  /// Padding a collision pair is held at [m], its link pair padding or the collision padding
+  double pairPadding( std::size_t pair_index ) const;
+
+  /**
    * @brief Set cache epsilon
    * @param epsilon new threshold
    */
@@ -216,6 +237,13 @@ private:
   /// Resize the latched safety-zone pairs, recycling their gradient storage.
   void resizeSafetyZonePairs( std::size_t count );
 
+  /// Recompute pair_paddings_ from the link pair paddings and the collision padding.
+  void updatePairPaddings();
+
+  /// How far pair k is outside its padding [m], negative inside it
+  double clearance( const std::size_t k ) const
+  { return geom_data_.distanceResults[k].min_distance - pair_paddings_[k]; }
+
   /**
    * @brief Keep only pairs attached to controlled joints (and ancestors).
    * @param controlled_joints names defining relevance
@@ -242,6 +270,8 @@ private:
   std::vector<Eigen::VectorXd> gradient_pool_; ///< spare gradients of dropped zone pairs
 
   double collision_padding_{ 0.0 };
+  std::vector<double> link_pair_paddings_; ///< per pair, NaN = the collision padding
+  std::vector<double> pair_paddings_;      ///< per pair, at most collision_padding_
   double collision_cache_epsilon_{ 1e-6 };
   double safety_zone_threshold_{ 0.0 };    ///< 0 = no gradient computation
   std::size_t max_safety_zone_pairs_{ 0 }; ///< cap on returned pairs; 0 = unlimited

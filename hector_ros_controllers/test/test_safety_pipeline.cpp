@@ -484,7 +484,7 @@ TEST( SafetyPipeline, HeadOnBlockStallsParksAndResumesOnNewReference )
   // Contact at the padding, gradient opposing +joint0 motion → damper enforces v0 <= 0
   Eigen::VectorXd gradient( 2 );
   gradient << -1.0, 0.0;
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, &gradient, 3 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, /*padding=*/0.0, &gradient, 3 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -529,7 +529,7 @@ TEST( SafetyPipeline, ResumeFromParkIsReportedByPrepare )
   std::vector<double> measured{ 0.0, 0.0 };
   Eigen::VectorXd gradient( 2 );
   gradient << -1.0, 0.0;
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -554,7 +554,7 @@ TEST( SafetyPipeline, ParkSurvivesInvalidation )
   std::vector<double> measured{ 0.0, 0.0 };
   Eigen::VectorXd gradient( 2 );
   gradient << -1.0, 0.0;
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -577,7 +577,7 @@ TEST( SafetyPipeline, UninfluenceablePairsAreDroppedAndCollisionWithoutConstrain
   std::vector<double> measured{ 0.0, 0.0 };
 
   Eigen::VectorXd zero_gradient = Eigen::VectorXd::Zero( 2 );
-  std::vector<Pipeline::PairCandidate> pairs{ { -0.01, &zero_gradient, 5 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { -0.01, /*padding=*/0.0, &zero_gradient, 5 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -630,7 +630,7 @@ TEST( SafetyPipeline, NonFinitePairDistanceBrakesToAStop )
 
     Eigen::VectorXd gradient( 2 );
     gradient << -1.0, 0.0;
-    std::vector<Pipeline::PairCandidate> pairs{ { distance, &gradient, 0 } };
+    std::vector<Pipeline::PairCandidate> pairs{ { distance, /*padding=*/0.0, &gradient, 0 } };
     Pipeline::CollisionObservation obs;
     obs.checks_active = true;
     obs.state_valid = true;
@@ -653,7 +653,7 @@ TEST( SafetyPipeline, NonFiniteGradientBrakesToAStop )
   ASSERT_NEAR( pipeline.velocity()[0], kVMax, 1e-6 );
 
   const Eigen::VectorXd gradient = Eigen::VectorXd::Constant( 2, kNaN );
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.02, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.02, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -661,6 +661,24 @@ TEST( SafetyPipeline, NonFiniteGradientBrakesToAStop )
   for ( int i = 0; i < 20; ++i ) { cycle( pipeline, reference, measured, obs ); }
   EXPECT_NEAR( pipeline.velocity()[0], 0.0, 1e-6 );
   EXPECT_FALSE( pipeline.wantsMotion() );
+}
+
+TEST( SafetyPipeline, EachPairKeepsItsOwnPaddingInTheQp )
+{
+  auto cfg = makeConfig();
+  cfg.qp.d_pad = 0.01;
+  Pipeline pipeline( cfg );
+  std::vector<double> measured{ 0.0, 0.0 };
+  const std::vector<double> reference{ 2.0, 0.0 };
+  const Eigen::VectorXd gradient = Eigen::Vector2d( 1.0, 0.0 );
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.03, /*padding=*/0.005, &gradient, 0 } };
+  Pipeline::CollisionObservation obs;
+  obs.checks_active = true;
+  obs.state_valid = true;
+  obs.pairs = &pairs;
+  cycle( pipeline, reference, measured, obs );
+  ASSERT_EQ( pipeline.qpInput().collisions.size(), 1 );
+  EXPECT_EQ( pipeline.qpInput().collisions.padding( 0 ), 0.005 );
 }
 
 TEST( SafetyPipeline, StepFollowsTheMeasuredPeriod )
@@ -687,7 +705,7 @@ TEST( SafetyPipeline, StallTimerFollowsTheMeasuredPeriod )
   std::vector<double> measured{ 0.0, 0.0 };
   Eigen::VectorXd gradient( 2 );
   gradient << -1.0, 0.0;
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -718,7 +736,7 @@ TEST( SafetyPipeline, ZeroPeriodMovesNothingAndStopsTheTimers )
 
   Eigen::VectorXd gradient( 2 );
   gradient << -1.0, 0.0;
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -777,7 +795,7 @@ Eigen::VectorXd sweepGradient()
 std::vector<double> runAgainstPair( Pipeline &pipeline, const double distance, const int cycles )
 {
   const Eigen::VectorXd gradient = sweepGradient();
-  std::vector<Pipeline::PairCandidate> pairs{ { distance, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { distance, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -1029,7 +1047,7 @@ TEST( SafetyPipeline, VelocityModeHeadOnBlockStallsAndParks )
 
   Eigen::VectorXd gradient( 2 );
   gradient << -1.0, 0.0;
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -1138,7 +1156,7 @@ TEST( SafetyPipeline, VelocityModeParksAgainAfterResumingIntoTheSameBlock )
 
   Eigen::VectorXd gradient( 1 );
   gradient << -1.0;
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.0, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;
@@ -1184,7 +1202,7 @@ TEST( SafetyPipeline, VelocityModeHoldPinsTheJointWithNoDemand )
 
   std::vector<double> measured{ 0.0, 0.0 };
   const Eigen::VectorXd gradient = sweepGradient(); // escapes by sweeping joint 1 aside
-  std::vector<Pipeline::PairCandidate> pairs{ { 0.001, &gradient, 0 } };
+  std::vector<Pipeline::PairCandidate> pairs{ { 0.001, /*padding=*/0.0, &gradient, 0 } };
   Pipeline::CollisionObservation obs;
   obs.checks_active = true;
   obs.state_valid = true;

@@ -270,7 +270,8 @@ SafetyPipeline::Events SafetyPipeline::step( const CollisionObservation &obs )
         // A pair the controlled joints cannot influence must not constrain (or even
         // infeasible-block) the QP. Candidates are sorted closest-first, so a full
         // storage keeps the closest ones.
-        if ( normal_.norm() > 1e-12 && input_.collisions.push( normal_, candidate.distance ) ) {
+        if ( normal_.norm() > 1e-12 &&
+             input_.collisions.push( normal_, candidate.distance, candidate.padding ) ) {
           constraint_pair_indices_.push_back( candidate.pair_index );
         }
       }

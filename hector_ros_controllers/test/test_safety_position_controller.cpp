@@ -1647,6 +1647,53 @@ TEST_F( SafetyPositionControllerCollisionTest, CollisionCheckerInitializedCorrec
   EXPECT_TRUE( controller_->collision_checker_ != nullptr );
 }
 
+TEST_F( SafetyPositionControllerCollisionTest, LinkPairPaddingsAreCheckedOnActivation )
+{
+  initWithCollisions(
+      {}, "test_robot_collision.urdf",
+      { rclcpp::Parameter( "collision_padding", 0.02 ),
+        rclcpp::Parameter( "padded_link_pairs", std::vector<std::string>{ "pair" } ),
+        rclcpp::Parameter( "link_pair_paddings.pair.links",
+                           std::vector<std::string>{ "link1", "link3" } ),
+        rclcpp::Parameter( "link_pair_paddings.pair.padding", 0.005 ) } );
+  configureWithSrdf();
+  setupHardwareInterfaces();
+  findMocks();
+  EXPECT_CALL( *status_pub_mock_, publish( ::testing::_ ) ).Times( ::testing::AnyNumber() );
+  ASSERT_EQ( controller_->on_activate( rclcpp_lifecycle::State() ),
+             controller_interface::CallbackReturn::SUCCESS );
+
+  const auto &checker = *controller_->collision_checker_;
+  bool found = false;
+  for ( std::size_t k = 0; k < checker.getNumCollisionPairs(); ++k ) {
+    const auto [a, b] = checker.getPairNames( k );
+    const bool padded =
+        std::minmax( a, b ) == std::minmax( std::string( "link1_0" ), std::string( "link3_0" ) );
+    found |= padded;
+    EXPECT_DOUBLE_EQ( checker.pairPadding( k ), padded ? 0.005 : 0.02 ) << a << " <-> " << b;
+  }
+  EXPECT_TRUE( found );
+
+  auto &pair = controller_->params_.link_pair_paddings.padded_link_pairs_map.at( "pair" );
+  pair.links = { "link1" };
+  EXPECT_EQ( controller_->on_activate( rclcpp_lifecycle::State() ),
+             controller_interface::CallbackReturn::ERROR )
+      << "a pair needs two links";
+  pair.links = { "link1", "no_such_link" };
+  EXPECT_EQ( controller_->on_activate( rclcpp_lifecycle::State() ),
+             controller_interface::CallbackReturn::ERROR )
+      << "a pair that matches no checked collision pair is a typo";
+  pair.links = { "link1", "link3" };
+  pair.padding = 0.03;
+  EXPECT_EQ( controller_->on_activate( rclcpp_lifecycle::State() ),
+             controller_interface::CallbackReturn::ERROR )
+      << "a pair padding above collision_padding";
+  pair.padding = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ( controller_->on_activate( rclcpp_lifecycle::State() ),
+             controller_interface::CallbackReturn::ERROR )
+      << "not a number";
+}
+
 TEST_F( SafetyPositionControllerCollisionTest, NoCollisionAllowsMovement )
 {
   initWithCollisions();
@@ -2448,6 +2495,7 @@ TEST_F( SafetyPositionControllerCollisionTest, LeavingThePaddingPublishesTheStat
   };
   run( M_PI ); // folds into a self-collision, the QP holds at the padding
   ASSERT_LT( captured.min_collision_distance, kPadding + 1e-3 );
+  EXPECT_DOUBLE_EQ( captured.min_collision_distance_padding, kPadding );
   run( 0.0 );
   EXPECT_GT( captured.min_collision_distance,
              kPadding + safety_position_controller::CollisionObserver::kContactReleaseMargin );

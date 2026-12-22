@@ -44,7 +44,10 @@ const std::vector<CollisionResult::PairInfo> &CollisionObserver::lastSafetyZoneP
 void CollisionObserver::clearObservation()
 {
   last_min_distance_ = std::numeric_limits<double>::max();
-  last_min_distance_pair_index_ = std::numeric_limits<std::size_t>::max();
+  last_min_distance_padding_ = 0.0;
+  last_contact_distance_ = std::numeric_limits<double>::max();
+  last_contact_padding_ = 0.0;
+  last_contact_pair_index_ = std::numeric_limits<std::size_t>::max();
   last_safety_zone_pairs_ = nullptr;
   was_in_collision_ = false;
 }
@@ -96,7 +99,10 @@ CollisionObserver::observe( const bool checks_active, const std::vector<double> 
   checker_->setSafetyZoneThreshold( safety_zone_threshold );
   const auto &cc_result = checker_->checkCollisionQ( q_ );
   last_min_distance_ = cc_result.min_distance;
-  last_min_distance_pair_index_ = cc_result.min_distance_pair_index;
+  last_min_distance_padding_ = cc_result.min_distance_padding;
+  last_contact_distance_ = cc_result.min_clearance + cc_result.min_clearance_padding;
+  last_contact_padding_ = cc_result.min_clearance_padding;
+  last_contact_pair_index_ = cc_result.min_clearance_pair_index;
   last_safety_zone_pairs_ = &cc_result.safety_zone_pairs;
   snapshot.observation.in_collision = cc_result.in_collision;
 
@@ -104,14 +110,14 @@ CollisionObserver::observe( const bool checks_active, const std::vector<double> 
   if ( cc_result.in_collision ) {
     snapshot.collision_started = !was_in_collision_;
     was_in_collision_ = true;
-  } else if ( was_in_collision_ &&
-              cc_result.min_distance > checker_->collisionPadding() + kContactReleaseMargin ) {
+  } else if ( was_in_collision_ && cc_result.min_clearance > kContactReleaseMargin ) {
     snapshot.collision_ended = true;
     was_in_collision_ = false;
   }
 
   for ( const auto &pair_info : cc_result.safety_zone_pairs ) {
-    pair_candidates_.push_back( { pair_info.distance, &pair_info.gradient, pair_info.pair_index } );
+    pair_candidates_.push_back(
+        { pair_info.distance, pair_info.padding, &pair_info.gradient, pair_info.pair_index } );
   }
   snapshot.observation.pairs = &pair_candidates_;
   return snapshot;

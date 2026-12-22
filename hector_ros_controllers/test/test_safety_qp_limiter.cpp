@@ -20,6 +20,7 @@ using safety_position_controller::SafetyQpParams;
 namespace
 {
 constexpr double kInf = std::numeric_limits<double>::infinity();
+constexpr double kPad = 0.01;
 
 SafetyQpParams makeParams( const int n, const double v_max = 1.0, const double a_acc = 100.0,
                            const double a_dec = 100.0 )
@@ -30,7 +31,7 @@ SafetyQpParams makeParams( const int n, const double v_max = 1.0, const double a
   p.a_acc = Eigen::VectorXd::Constant( n, a_acc );
   p.a_dec = Eigen::VectorXd::Constant( n, a_dec );
   p.damper_xi = 2.0;
-  p.d_pad = 0.01;
+  p.d_pad = kPad;
   p.d_zone = 0.05;
   p.max_repulsion_speed = 0.05;
   p.max_collision_constraints = 5;
@@ -184,7 +185,7 @@ TEST( SafetyQpLimiter, BlockedDirectionSlidesTangentially )
   auto in = makeInput( 2 );
   in.v_des << -0.8, -0.5; // wants to move INTO the obstacle and sideways
   in.v_prev = in.v_des;   // acceleration not binding
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), /*distance=*/0.01 );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), /*distance=*/0.01, kPad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -202,12 +203,30 @@ TEST( SafetyQpLimiter, DamperLimitsApproachSpeedInsideZone )
   in.v_prev << -1.0;
 
   const double d = 0.03; // halfway between pad (0.01) and zone (0.05)
-  in.collisions.push( ( Eigen::VectorXd( 1 ) << 1.0 ).finished(), d );
+  in.collisions.push( ( Eigen::VectorXd( 1 ) << 1.0 ).finished(), d, params.d_pad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
   // allowed approach speed: xi * (d - pad)/(zone - pad) = 2.0 * 0.5 = 1.0 m/s per unit gradient
   const double allowed = params.damper_xi * ( d - params.d_pad ) / ( params.d_zone - params.d_pad );
+  EXPECT_NEAR( res.v[0], -allowed, 1e-5 );
+}
+
+TEST( SafetyQpLimiter, DamperMeasuresFromThePairsOwnPadding )
+{
+  auto params = makeParams( 1 );
+  params.d_pad = 0.03;
+  SafetyQpLimiter limiter( 1, params );
+  auto in = makeInput( 1 );
+  in.v_des << -1.0;
+  in.v_prev << -1.0;
+
+  const double d = 0.02, padding = 0.01;
+  in.collisions.push( ( Eigen::VectorXd( 1 ) << 1.0 ).finished(), d, padding );
+
+  const auto res = limiter.solve( in );
+  ASSERT_TRUE( res.solved );
+  const double allowed = params.damper_xi * ( d - padding ) / ( params.d_zone - padding );
   EXPECT_NEAR( res.v[0], -allowed, 1e-5 );
 }
 
@@ -217,7 +236,7 @@ TEST( SafetyQpLimiter, PenetrationCausesCappedPushOut )
   SafetyQpLimiter limiter( 1, params );
   auto in = makeInput( 1 );
   in.v_des << 0.0; // no desire to move — push-out must come from the damper
-  in.collisions.push( ( Eigen::VectorXd( 1 ) << 1.0 ).finished(), /*distance=*/0.0 );
+  in.collisions.push( ( Eigen::VectorXd( 1 ) << 1.0 ).finished(), /*distance=*/0.0, params.d_pad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -232,8 +251,8 @@ TEST( SafetyQpLimiter, OpposingConstraintsStopOnlyThatAxis )
   in.v_des << 0.7, 0.4;
   in.v_prev = in.v_des;
   // Two opposing walls at the padding on the x axis: v_x >= 0 and v_x <= 0
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.01 );
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << -1.0, 0.0 ).finished(), 0.01 );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.01, kPad );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << -1.0, 0.0 ).finished(), 0.01, kPad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -249,7 +268,7 @@ TEST( SafetyQpLimiter, ExcessConstraintsAreDropped )
   auto in = makeInput( 2 );
   in.v_des << 0.1, 0.1;
   for ( int k = 0; k < 5; ++k ) {
-    in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.04 );
+    in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.04, params.d_pad );
   }
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -268,8 +287,8 @@ TEST( SafetyQpLimiter, WedgedRelaxesPushOutAndAllowsEscape )
   auto in = makeInput( 2 );
   in.v_des << 0.6, 0.4;  // x is wedged, y is free
   in.v_prev << 0.0, 0.0; // standstill: the old pure-braking fallback would stay frozen
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), -0.02 );
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << -1.0, 0.0 ).finished(), -0.02 );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), -0.02, kPad );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << -1.0, 0.0 ).finished(), -0.02, kPad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -287,9 +306,9 @@ TEST( SafetyQpLimiter, WedgedOutwardMotionIsAllowed )
   auto in = makeInput( 2 );
   in.v_des << 0.0, 0.8;
   in.v_prev << 0.0, 0.8; // acceleration not binding
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), -0.02 );
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << -1.0, 0.0 ).finished(), -0.02 );
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 0.0, 1.0 ).finished(), -0.01 );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), -0.02, kPad );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << -1.0, 0.0 ).finished(), -0.02, kPad );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 0.0, 1.0 ).finished(), -0.01, kPad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -306,9 +325,9 @@ TEST( SafetyQpLimiter, WedgeKeepsTheDeepestPushOut )
   auto params = makeParams( 2 );
   SafetyQpLimiter limiter( 2, params );
   auto in = makeInput( 2 );
-  in.collisions.push( Eigen::Vector2d( 1.0, 0.0 ), -0.005 );
-  in.collisions.push( Eigen::Vector2d( -1.0, 0.0 ), -0.005 );
-  in.collisions.push( Eigen::Vector2d( 0.0, 1.0 ), -0.02 );
+  in.collisions.push( Eigen::Vector2d( 1.0, 0.0 ), -0.005, params.d_pad );
+  in.collisions.push( Eigen::Vector2d( -1.0, 0.0 ), -0.005, params.d_pad );
+  in.collisions.push( Eigen::Vector2d( 0.0, 1.0 ), -0.02, params.d_pad );
 
   const auto &res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -317,6 +336,25 @@ TEST( SafetyQpLimiter, WedgeKeepsTheDeepestPushOut )
   EXPECT_EQ( res.collision_rhs[1], 0.0 );
   EXPECT_EQ( res.collision_rhs[2], params.max_repulsion_speed );
   EXPECT_NEAR( res.v[0], 0.0, 1e-9 );
+  EXPECT_NEAR( res.v[1], params.max_repulsion_speed, 1e-9 ) << "the deepest pair is pushed out";
+}
+
+TEST( SafetyQpLimiter, WedgeMeasuresDepthIntoEachPairsOwnPadding )
+{
+  // The wedging pairs are closer but only 1 mm inside their small padding, the y pair is
+  // 2 cm inside its padding
+  auto params = makeParams( 2 );
+  params.d_pad = 0.03;
+  SafetyQpLimiter limiter( 2, params );
+  auto in = makeInput( 2 );
+  in.collisions.push( Eigen::Vector2d( 1.0, 0.0 ), 0.004, 0.005 );
+  in.collisions.push( Eigen::Vector2d( -1.0, 0.0 ), 0.004, 0.005 );
+  in.collisions.push( Eigen::Vector2d( 0.0, 1.0 ), 0.01, 0.03 );
+
+  const auto &res = limiter.solve( in );
+  ASSERT_TRUE( res.solved );
+  EXPECT_TRUE( res.push_out_relaxed );
+  EXPECT_EQ( res.collision_rhs[2], params.max_repulsion_speed );
   EXPECT_NEAR( res.v[1], params.max_repulsion_speed, 1e-9 ) << "the deepest pair is pushed out";
 }
 
@@ -334,7 +372,7 @@ TEST( SafetyQpLimiter, ContactCrawlClampsTangentialSpeedInsidePadding )
   in.v_des << 0.0, 0.9; // fast tangential grind along the contact
   in.v_prev << 0.0, 0.2;
   // Pair inside the padding (0.005 < 0.01) → crawl engages; push-out demanded on x
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.005 );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.005, params.d_pad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -352,7 +390,7 @@ TEST( SafetyQpLimiter, ContactCrawlDeceleratesFromEntrySpeed )
   auto in = makeInput( 2 );
   in.v_des << 0.0, 1.0;
   in.v_prev << 0.0, 1.0; // entered the padding still fast
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.002 );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), 0.002, params.d_pad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -380,7 +418,24 @@ TEST( SafetyQpLimiter, ContactCrawlInactiveOutsidePadding )
   in.v_prev << 0.8;
   // In the zone but outside the padding → no crawl (tangential pair: zero gradient on
   // the moving joint would be skipped upstream; here use an orthogonal-ish weak normal)
-  in.collisions.push( ( Eigen::VectorXd( 1 ) << 0.01 ).finished(), 0.03 );
+  in.collisions.push( ( Eigen::VectorXd( 1 ) << 0.01 ).finished(), 0.03, params.d_pad );
+
+  const auto res = limiter.solve( in );
+  ASSERT_TRUE( res.solved );
+  EXPECT_NEAR( res.v[0], 0.8, 1e-4 );
+}
+
+TEST( SafetyQpLimiter, ContactCrawlInactiveOutsideThePairsOwnPadding )
+{
+  auto params = makeParams( 1 );
+  params.d_pad = 0.03;
+  params.contact_crawl_speed = 0.2;
+  SafetyQpLimiter limiter( 1, params );
+
+  auto in = makeInput( 1 );
+  in.v_des << 0.8;
+  in.v_prev << 0.8;
+  in.collisions.push( ( Eigen::VectorXd( 1 ) << 0.01 ).finished(), 0.02, /*padding=*/0.01 );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -399,9 +454,9 @@ TEST( SafetyQpLimiter, DeepestPairKeepsPushOutInPocket )
   SafetyQpLimiter limiter( 2, makeParams( 2 ) );
   auto in = makeInput( 2 );
   in.v_des << 0.0, 0.0;
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), -0.02 ); // deepest
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 0.0, 1.0 ).finished(), -0.005 );
-  in.collisions.push( ( Eigen::VectorXd( 2 ) << 0.0, -1.0 ).finished(), -0.004 );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 1.0, 0.0 ).finished(), -0.02, kPad ); // deepest
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 0.0, 1.0 ).finished(), -0.005, kPad );
+  in.collisions.push( ( Eigen::VectorXd( 2 ) << 0.0, -1.0 ).finished(), -0.004, kPad );
 
   const auto res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -423,7 +478,7 @@ TEST( SafetyQpLimiter, InfeasibleFallsBackToBraking )
   auto in = makeInput( 1 );
   in.v_des << 0.0;
   in.v_prev << -0.4; // still moving toward the obstacle
-  in.collisions.push( ( Eigen::VectorXd( 1 ) << 1.0 ).finished(), /*distance=*/-0.01 );
+  in.collisions.push( ( Eigen::VectorXd( 1 ) << 1.0 ).finished(), /*distance=*/-0.01, kPad );
 
   const auto res = limiter.solve( in );
   EXPECT_TRUE( res.braking );
@@ -450,9 +505,9 @@ namespace
 double unrelaxedCollisionRhs( const SafetyQpParams &params, const SafetyQpInput &in, const int k )
 {
   const double distance = in.collisions.distance( k );
-  const double damper =
-      -params.damper_xi * ( distance - params.d_pad ) / ( params.d_zone - params.d_pad );
-  const double dist = distance - params.d_pad;
+  const double padding = in.collisions.padding( k );
+  const double damper = -params.damper_xi * ( distance - padding ) / ( params.d_zone - padding );
+  const double dist = distance - padding;
   double braking = 0.0;
   if ( dist > 0.0 ) {
     const double a =
@@ -588,7 +643,7 @@ TEST( SafetyQpLimiter, SolutionIsOptimalAndRelaxesOnlyWhenInfeasible )
     for ( int k = 0; k < num_collisions; ++k ) {
       const Eigen::VectorXd normal =
           Eigen::VectorXd::NullaryExpr( n, [&]() { return 0.3 * unit( rng ); } );
-      in.collisions.push( normal, 0.12 * std::abs( unit( rng ) ) );
+      in.collisions.push( normal, 0.12 * std::abs( unit( rng ) ), params.d_pad );
     }
     const auto &res = limiter.solve( in );
     const int m = res.num_collision_constraints;
@@ -657,10 +712,10 @@ TEST( SafetyQpLimiter, DuplicateAndNearParallelRowsKeepTheTightest )
   in.v_des << -0.8, 0.3;
   in.v_prev = in.v_des;
   for ( const double distance : { 0.03, 0.02, 0.03, 0.025 } ) {
-    in.collisions.push( Eigen::Vector2d( 1.0, 0.0 ), distance );
+    in.collisions.push( Eigen::Vector2d( 1.0, 0.0 ), distance, kPad );
   }
-  in.collisions.push( Eigen::Vector2d( 1.0, 1e-9 ), 0.02 );
-  in.collisions.push( Eigen::Vector2d( 1.0, -1e-9 ), 0.021 );
+  in.collisions.push( Eigen::Vector2d( 1.0, 1e-9 ), 0.02, kPad );
+  in.collisions.push( Eigen::Vector2d( 1.0, -1e-9 ), 0.021, kPad );
 
   const auto &res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -682,7 +737,7 @@ TEST( SafetyQpLimiter, ZeroNormalPushOutIsRelaxed )
   auto in = makeInput( 2 );
   in.v_des << 0.4, -0.2;
   in.v_prev = in.v_des;
-  in.collisions.push( Eigen::Vector2d::Zero(), -0.02 );
+  in.collisions.push( Eigen::Vector2d::Zero(), -0.02, kPad );
 
   const auto &res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -704,10 +759,11 @@ TEST( SafetyQpLimiter, KeepsExactlyMaxCollisionConstraintsRows )
   in.v_prev = in.v_des;
   for ( int k = 0; k < 63; ++k ) {
     const double angle = 0.1 * k;
-    in.collisions.push( 0.3 * Eigen::Vector2d( std::cos( angle ), std::sin( angle ) ), 0.2 );
+    in.collisions.push( 0.3 * Eigen::Vector2d( std::cos( angle ), std::sin( angle ) ), 0.2,
+                        params.d_pad );
   }
-  in.collisions.push( Eigen::Vector2d( 1.0, 0.0 ), 0.015 );
-  in.collisions.push( Eigen::Vector2d( 0.0, 1.0 ), 0.015 );
+  in.collisions.push( Eigen::Vector2d( 1.0, 0.0 ), 0.015, params.d_pad );
+  in.collisions.push( Eigen::Vector2d( 0.0, 1.0 ), 0.015, params.d_pad );
 
   const auto &res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -728,7 +784,7 @@ TEST( SafetyQpLimiter, CollisionFlowsAroundPinnedJoints )
   in.v_des << -1.0, 0.0, 0.0;
   in.v_prev << -0.8, 0.5, 0.0;
   in.hold = { 0, 1, 1 };
-  in.collisions.push( Eigen::Vector3d( 1.0, 1.0, 1.0 ), 0.02 );
+  in.collisions.push( Eigen::Vector3d( 1.0, 1.0, 1.0 ), 0.02, params.d_pad );
 
   const auto &res = limiter.solve( in );
   ASSERT_TRUE( res.solved );
@@ -751,7 +807,7 @@ TEST( SafetyQpLimiter, DegenerateVertexWithMoreTightRowsThanJoints )
   for ( const Eigen::Vector2d &normal :
         { Eigen::Vector2d( 1.0, 0.0 ), Eigen::Vector2d( 0.0, 1.0 ), Eigen::Vector2d( 0.5, 0.5 ),
           Eigen::Vector2d( 0.7, 0.3 ) } ) {
-    in.collisions.push( normal, -0.005 );
+    in.collisions.push( normal, -0.005, kPad );
   }
 
   const auto &res = limiter.solve( in );
@@ -789,7 +845,7 @@ TEST( SafetyQpLimiter, FeasibleStandstillIsNeverReportedInfeasible )
         normal = previous() + 1e-9 * Eigen::VectorXd::NullaryExpr( n, [&]() { return unit( rng ); } );
       }
       const double distance = params.d_pad + ( k % 3 == 0 ? 0.0 : 0.05 * std::abs( unit( rng ) ) );
-      in.collisions.push( normal, distance );
+      in.collisions.push( normal, distance, params.d_pad );
     }
     const auto &res = limiter.solve( in );
     ASSERT_TRUE( res.solved ) << "cycle " << cycle;
@@ -860,7 +916,7 @@ int simulateDiscScenario( SafetyQpLimiter &limiter, const SafetyQpParams &params
     const double d = diff.norm() - obstacle_radius;
     in.collisions.clear();
     if ( d < params.d_zone ) {
-      in.collisions.push( diff.normalized(), d );
+      in.collisions.push( diff.normalized(), d, params.d_pad );
     }
 
     const auto res = limiter.solve( in );
@@ -954,7 +1010,7 @@ TEST( SafetyQpLimiter, HeldJointCannotBePushedOutOfACollision )
   in.v_des << 0.5, 0.0;
   in.hold = { 0, 1 };
   // Penetrating: the damper RHS is positive, i.e. it actively demands separation.
-  in.collisions.push( Eigen::Vector2d( -1.0, 1.0 ), -0.005 );
+  in.collisions.push( Eigen::Vector2d( -1.0, 1.0 ), -0.005, kPad );
 
   const auto &r = limiter.solve( in );
   EXPECT_NEAR( r.v[1], 0.0, 1e-9 ) << "the resting joint must not be swept away";

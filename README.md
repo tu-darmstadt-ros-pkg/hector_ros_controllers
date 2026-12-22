@@ -65,6 +65,7 @@ A **safety layer for joint position commands**, usable both
 | `check_self_collisions`            | `bool`     | `true`  | Enables self-collision damper constraints. Configuration is refused if enabled with zero collision pairs. *(read-only)* |
 | `use_broadphase`                   | `bool`     | `true`  | AABB-tree broadphase before narrow-phase GJK (3–5× speedup). *(read-only)*                                          |
 | `collision_padding`                | `double`   | `0.01`  | Minimum allowed link-to-link distance [m]. Bounds: [0.0, 1.0].                                                       |
+| `padded_link_pairs`                | `string[]` | `[]`    | Names of link pairs with their own, smaller padding, each set as `link_pair_paddings.<name>.links` (two URDF links) and `.padding` [m], at most `collision_padding`. For parts that pass closely by design, such as flippers without play. |
 | `collision_safety_zone`            | `double`   | `0.05`  | Outer damper zone [m]; a pair inside it constrains the approach speed. Must be > `collision_padding`.                |
 | `collision_cache_epsilon`          | `double`   | `1e-6`  | Pose change [rad] below which the previous collision result is reused. Bounds: [0.0, 0.01].                          |
 | `acceleration_limits.*.limit`      | `double`   | `8.0`   | Per-joint speed-up limit [rad/s²]. Bounds: [0.001, 10000.0].                                                         |

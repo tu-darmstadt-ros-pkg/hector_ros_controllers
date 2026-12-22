@@ -42,7 +42,8 @@ SafetyQpInput makeInput( const int n, const int num_collisions, std::mt19937 &rn
   for ( int k = 0; k < num_collisions; ++k ) {
     const Eigen::VectorXd normal =
         Eigen::VectorXd::NullaryExpr( n, [&]() { return 0.2 * unit( rng ); } );
-    in.collisions.push( normal, 0.015 + 0.03 * std::abs( unit( rng ) ) ); // inside the safety zone
+    in.collisions.push( normal, 0.015 + 0.03 * std::abs( unit( rng ) ),
+                        0.03 ); // inside the safety zone
   }
   return in;
 }
@@ -95,7 +96,8 @@ void solveSequence( benchmark::State &state, const int n, const SafetyQpParams &
     spread.reserve( num_collisions, n );
     for ( Eigen::Index k = 0; k < in.collisions.size(); ++k ) {
       spread.push( in.collisions.normal( k ).transpose(),
-                   params.d_pad + ( params.d_zone - params.d_pad ) * std::abs( unit( rng ) ) );
+                   params.d_pad + ( params.d_zone - params.d_pad ) * std::abs( unit( rng ) ),
+                   params.d_pad );
     }
     in.collisions = spread;
     inputs.push_back( std::move( in ) );

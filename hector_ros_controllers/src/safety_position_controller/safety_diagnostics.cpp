@@ -57,11 +57,13 @@ SafetyDiagnostics::SafetyDiagnostics( rclcpp_lifecycle::LifecycleNode::SharedPtr
 }
 
 void SafetyDiagnostics::updateSnapshot( const SafetyPipeline *pipeline, const double min_distance,
+                                        const double min_distance_padding,
                                         const std::size_t num_pairs_in_safety_zone,
                                         const double manipulability )
 {
   StatusSnapshot snap;
   snap.min_distance = min_distance;
+  snap.min_distance_padding = min_distance_padding;
   snap.manipulability = manipulability;
   snap.num_pairs_in_safety_zone = static_cast<uint32_t>( num_pairs_in_safety_zone );
   if ( pipeline ) {
@@ -137,6 +139,7 @@ void SafetyDiagnostics::publishStatus( const StatusFlags &flags )
   msg.current_limits_enabled = config.current_limits_enabled;
   msg.collision_check_enabled = config.collision_check_enabled;
   msg.min_collision_distance = snap.min_distance;
+  msg.min_collision_distance_padding = snap.min_distance_padding;
   msg.num_pairs_in_safety_zone = snap.num_pairs_in_safety_zone;
   msg.manipulability = snap.manipulability;
   msg.qp_solved = snap.qp_solved;
@@ -365,6 +368,7 @@ SafetyDiagnostics::blockedJoint( const SafetyPipeline &pipeline, const std::size
       worst_opposition = opposition;
       blocked.pair_index = pair_indices[k];
       blocked.pair_distance = qp_input.collisions.distance( kk );
+      blocked.pair_padding = qp_input.collisions.padding( kk );
       blocked.gradient = -opposition * blocked.direction;
     }
   }
@@ -372,9 +376,12 @@ SafetyDiagnostics::blockedJoint( const SafetyPipeline &pipeline, const std::size
 }
 
 void SafetyDiagnostics::recordStall( const Event::Type type, const SafetyPipeline &pipeline,
-                                     const double min_distance )
+                                     const double min_distance, const double padding )
 {
-  Event event{ .type = type, .min_distance = min_distance, .stall_time = pipeline.stallTime() };
+  Event event{ .type = type,
+               .min_distance = min_distance,
+               .padding = padding,
+               .stall_time = pipeline.stallTime() };
   for ( std::size_t i = 0; i < params_.joints.size(); ++i ) {
     const auto blocked = blockedJoint( pipeline, i );
     if ( !blocked ) {
@@ -412,17 +419,22 @@ void SafetyDiagnostics::logEvent( const Event &event ) const
       RCLCPP_WARN( logger, "Collision: '%s' penetrates by %.4f m%s. QP pushing out.",
                    pairName( event.pair_index ).c_str(), -event.min_distance, more.c_str() );
     } else {
-      RCLCPP_WARN( logger, "Padding contact: '%s' at %.4f m%s. QP holding.",
-                   pairName( event.pair_index ).c_str(), event.min_distance, more.c_str() );
+      RCLCPP_WARN( logger, "Padding contact: '%s' at %.4f m (padding %.4f m)%s. QP holding.",
+                   pairName( event.pair_index ).c_str(), event.min_distance, event.padding,
+                   more.c_str() );
     }
     break;
   }
   case Event::Type::ContactEnded:
-    RCLCPP_INFO( logger, "Padding contact cleared (min_dist=%.4f m).", event.min_distance );
+    RCLCPP_INFO( logger, "Padding contact cleared (min_dist=%.4f m, padding %.4f m).",
+                 event.min_distance, event.padding );
     break;
   case Event::Type::Stalled:
-    RCLCPP_WARN( logger, "Motion stalled for %.1f s (min_dist=%.4f m): %s. Upstream should replan.",
-                 event.stall_time, event.min_distance, describe( event.blocked ).c_str() );
+    RCLCPP_WARN( logger,
+                 "Motion stalled for %.1f s (min_dist=%.4f m, padding %.4f m): %s. Upstream "
+                 "should replan.",
+                 event.stall_time, event.min_distance, event.padding,
+                 describe( event.blocked ).c_str() );
     break;
   case Event::Type::Parked:
     RCLCPP_WARN( logger,
@@ -453,8 +465,8 @@ std::string SafetyDiagnostics::describe( const BlockedJoint &blocked ) const
     oss << "has no opposing collision constraint (velocity or position bounds?)";
   } else {
     oss << "blocked by '" << pairName( blocked.pair_index ) << "' (d=" << std::fixed
-        << std::setprecision( 4 ) << blocked.pair_distance << " m, g_i=" << std::setprecision( 3 )
-        << blocked.gradient << ")";
+        << std::setprecision( 4 ) << blocked.pair_distance << " m, padding " << blocked.pair_padding
+        << " m, g_i=" << std::setprecision( 3 ) << blocked.gradient << ")";
   }
   return oss.str();
 }

@@ -188,6 +188,9 @@ private:
    */
   bool setup_pipeline_on_activate();
 
+  /// Hand 'padded_link_pairs' to the collision checker; false on a pair it cannot apply.
+  bool apply_link_pair_paddings();
+
   /**
    * @brief Safety pipeline cycle: prepare (desired velocity, boxes, park), collision
    * observation at the commanded configuration, step (solve, integrate, stall/park),

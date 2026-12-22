@@ -82,6 +82,7 @@ public:
   /// joint_v_index). The gradient pointer must stay valid until step() returns.
   struct PairCandidate {
     double distance{ 0.0 };
+    double padding{ 0.0 };
     const Eigen::VectorXd *gradient{ nullptr };
     std::size_t pair_index{ 0 };
   };
