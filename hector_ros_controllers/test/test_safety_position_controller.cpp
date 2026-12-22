@@ -52,7 +52,7 @@ public:
 
   void resetControllerSpecificMocks() { bypass_service_mock_.reset(); }
 
-  void findControllerSpecificMocks( const std::string &node_name )
+  void findControllerSpecificMocks( const std::string & /*node_name*/ )
   {
     bypass_service_mock_ = rtest::findService<std_srvs::srv::SetBool>( controller_->get_node(),
                                                                        "~/bypass_safety_checks" );

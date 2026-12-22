@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <ament_index_cpp/get_package_share_path.hpp>
 #include <rtest/action_server_mock.hpp>
 #include <rtest/publisher_mock.hpp>
 #include <rtest/static_registry.hpp>
@@ -39,12 +39,11 @@ namespace
 
 std::string loadGripperUrdf()
 {
-  const std::string path =
-      ament_index_cpp::get_package_share_directory( "hector_ros_controllers" ) +
-      "/test/config/test_gripper.urdf";
+  const auto path = ament_index_cpp::get_package_share_path( "hector_ros_controllers" ) /
+                    "test/config/test_gripper.urdf";
   std::ifstream ifs( path );
   if ( !ifs.is_open() ) {
-    throw std::runtime_error( "Cannot open test URDF file: " + path );
+    throw std::runtime_error( "Cannot open test URDF file: " + path.string() );
   }
   return std::string( std::istreambuf_iterator<char>( ifs ), std::istreambuf_iterator<char>() );
 }
@@ -821,7 +820,7 @@ protected:
   // would normally trigger). Required to actually fire mock methods like succeed().
   void runActiveGoalNonRealtime()
   {
-    auto active = std::atomic_load( &controller_->rt_active_goal_ );
+    auto active = controller_->rt_active_goal_.load();
     if ( active )
       active->runNonRealtime();
   }
@@ -928,13 +927,12 @@ TEST_F( GripperPositionEffortLifecycleTest, CancelDeliversCanceledToClient )
   } );
 
   cancelGoal( gh );
-  EXPECT_FALSE( std::atomic_load( &controller_->rt_active_goal_ ) )
-      << "Active goal must be cleared after cancel";
+  EXPECT_FALSE( controller_->rt_active_goal_.load() ) << "Active goal must be cleared after cancel";
   testing::Mock::VerifyAndClearExpectations( gh.get() );
 
   canceling->store( true );
   EXPECT_CALL( *gh, canceled( testing::_ ) ).Times( 1 );
-  auto prev = std::atomic_load( &controller_->previous_rt_goal_ );
+  auto prev = controller_->previous_rt_goal_.load();
   ASSERT_TRUE( prev ) << "the canceled goal waits for the goal timer";
   prev->runNonRealtime();
 }
@@ -956,9 +954,8 @@ TEST_F( GripperPositionEffortLifecycleTest, ReachedGoalDeliversSucceedToClient )
   setVelocity( 0.0 );
   callUpdate( 0.0 );
 
-  EXPECT_FALSE( std::atomic_load( &controller_->rt_active_goal_ ) )
-      << "Active goal must be cleared";
-  auto prev = std::atomic_load( &controller_->previous_rt_goal_ );
+  EXPECT_FALSE( controller_->rt_active_goal_.load() ) << "Active goal must be cleared";
+  auto prev = controller_->previous_rt_goal_.load();
   ASSERT_TRUE( prev ) << "Previous goal handle must be retained for the timer to flush";
 
   // Simulate the wall_timer's next tick. In production this happens within
@@ -980,8 +977,8 @@ TEST_F( GripperPositionEffortLifecycleTest, TopicPreemptionDeliversAbortToClient
   injectPositionCommand( 0.3 );
   callUpdate( 0.0 );
 
-  EXPECT_FALSE( std::atomic_load( &controller_->rt_active_goal_ ) );
-  auto prev = std::atomic_load( &controller_->previous_rt_goal_ );
+  EXPECT_FALSE( controller_->rt_active_goal_.load() );
+  auto prev = controller_->previous_rt_goal_.load();
   ASSERT_TRUE( prev );
 
   prev->runNonRealtime();
@@ -1005,7 +1002,7 @@ TEST_F( GripperPositionEffortLifecycleTest, NoFeedbackAfterReachedGoal )
   setVelocity( 0.0 );
   callUpdate( 0.0 );
 
-  auto prev = std::atomic_load( &controller_->previous_rt_goal_ );
+  auto prev = controller_->previous_rt_goal_.load();
   ASSERT_TRUE( prev );
   prev->runNonRealtime();
 }
@@ -1026,15 +1023,14 @@ TEST_F( GripperPositionEffortLifecycleTest, AcceptingNewGoalFlushesPreviousTermi
   // Topic preempts the first goal in RT — terminal flag set, flush deferred to timer.
   injectPositionCommand( 0.3 );
   callUpdate( 0.0 );
-  ASSERT_TRUE( std::atomic_load( &controller_->previous_rt_goal_ ) )
-      << "Previous goal must be retained";
+  ASSERT_TRUE( controller_->previous_rt_goal_.load() ) << "Previous goal must be retained";
 
   // Before the wall_timer fires, a new action goal arrives. The new accepted_callback
   // MUST synchronously flush the previous goal so its abort reaches the client even
   // though the next line replaces the timer.
   auto second_gh = acceptGoal( 0.6, 2.0 );
 
-  EXPECT_FALSE( std::atomic_load( &controller_->previous_rt_goal_ ) )
+  EXPECT_FALSE( controller_->previous_rt_goal_.load() )
       << "previous_rt_goal_ must be cleared after flush_previous_goal_if_any";
   // first_gh.abort should have been called by the synchronous flush — verified by the
   // EXPECT_CALL above.
@@ -1117,8 +1113,8 @@ TEST_F( GripperPositionEffortLifecycleTest, NaNPositionTopicDoesNotPreemptActive
   callUpdate( 0.0 );
   EXPECT_NEAR( cmdPos(), 0.5, 1e-9 );
   EXPECT_NEAR( cmdEffort(), 2.0, 1e-9 );
-  EXPECT_TRUE( std::atomic_load( &controller_->rt_active_goal_ ) ) << "Goal must still be active";
-  EXPECT_FALSE( std::atomic_load( &controller_->previous_rt_goal_ ) )
+  EXPECT_TRUE( controller_->rt_active_goal_.load() ) << "Goal must still be active";
+  EXPECT_FALSE( controller_->previous_rt_goal_.load() )
       << "Goal must not have been moved to previous (= preempted) state";
 
   // NaN topic arrives — must be dropped, must NOT preempt the goal
@@ -1127,9 +1123,9 @@ TEST_F( GripperPositionEffortLifecycleTest, NaNPositionTopicDoesNotPreemptActive
 
   EXPECT_NEAR( cmdPos(), 0.5, 1e-9 ) << "NaN topic must not change the position command";
   EXPECT_NEAR( cmdEffort(), 2.0, 1e-9 ) << "NaN topic must not change the effort command";
-  EXPECT_TRUE( std::atomic_load( &controller_->rt_active_goal_ ) )
+  EXPECT_TRUE( controller_->rt_active_goal_.load() )
       << "NaN topic must not preempt the active action goal";
-  EXPECT_FALSE( std::atomic_load( &controller_->previous_rt_goal_ ) )
+  EXPECT_FALSE( controller_->previous_rt_goal_.load() )
       << "NaN topic must not transition the goal to previous (= preempted) state";
 }
 
@@ -1140,16 +1136,16 @@ TEST_F( GripperPositionEffortLifecycleTest, NaNVelocityTopicDoesNotPreemptActive
   auto gh = acceptGoal( 0.5, 2.0 );
 
   callUpdate( 0.0 );
-  EXPECT_TRUE( std::atomic_load( &controller_->rt_active_goal_ ) );
-  EXPECT_FALSE( std::atomic_load( &controller_->previous_rt_goal_ ) );
+  EXPECT_TRUE( controller_->rt_active_goal_.load() );
+  EXPECT_FALSE( controller_->previous_rt_goal_.load() );
 
   injectVelocityCommand( std::numeric_limits<double>::infinity() );
   callUpdate( 0.01 );
 
   EXPECT_NEAR( cmdPos(), 0.5, 1e-9 );
-  EXPECT_TRUE( std::atomic_load( &controller_->rt_active_goal_ ) )
+  EXPECT_TRUE( controller_->rt_active_goal_.load() )
       << "Inf velocity must not preempt the active action goal";
-  EXPECT_FALSE( std::atomic_load( &controller_->previous_rt_goal_ ) );
+  EXPECT_FALSE( controller_->previous_rt_goal_.load() );
 }
 
 // Bug 4 regression: goal_callback must REJECT non-finite goals up front so the action
@@ -1196,8 +1192,8 @@ TEST_F( GripperPositionEffortLifecycleTest, AcceptingTwoGoalsRapidlyDeliversBoth
   setVelocity( 0.0 );
   callUpdate( 0.0 );
   // A's terminal flag is now set on the wrapper but flush is deferred to the wall timer.
-  EXPECT_FALSE( std::atomic_load( &controller_->rt_active_goal_ ) );
-  ASSERT_TRUE( std::atomic_load( &controller_->previous_rt_goal_ ) )
+  EXPECT_FALSE( controller_->rt_active_goal_.load() );
+  ASSERT_TRUE( controller_->previous_rt_goal_.load() )
       << "Goal A must be parked in previous_rt_goal_ awaiting flush";
 
   // Goal B arrives BEFORE the timer fires. accepted_callback must flush A synchronously.
@@ -1206,7 +1202,7 @@ TEST_F( GripperPositionEffortLifecycleTest, AcceptingTwoGoalsRapidlyDeliversBoth
     (void)mock;
   } );
 
-  EXPECT_FALSE( std::atomic_load( &controller_->previous_rt_goal_ ) )
+  EXPECT_FALSE( controller_->previous_rt_goal_.load() )
       << "previous_rt_goal_ must have been flushed and cleared by accepted_callback";
   // gh_a.succeed should have fired exactly once, verified by the EXPECT_CALL above.
 }
@@ -1232,7 +1228,7 @@ TEST_F( GripperPositionEffortLifecycleTest, ALaterGoalLeavesAnEarlierGoalsResult
 
   setPosition( 0.7 );
   callUpdate( 0.01 );
-  ASSERT_FALSE( std::atomic_load( &controller_->rt_active_goal_ ) ) << "goal B succeeded";
+  ASSERT_FALSE( controller_->rt_active_goal_.load() ) << "goal B succeeded";
   EXPECT_DOUBLE_EQ( result_a->position, 0.5 ) << "goal B rewrote goal A's result";
 }
 

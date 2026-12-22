@@ -222,8 +222,8 @@ GripperPositionEffortController::on_activate( const rclcpp_lifecycle::State & )
   hold_requested_.store( false );
 
   // Reset action / topic state
-  store_goal_slot( rt_active_goal_, nullptr );
-  store_goal_slot( previous_rt_goal_, nullptr );
+  rt_active_goal_.store( nullptr );
+  previous_rt_goal_.store( nullptr );
   rt_position_cmd_.writeFromNonRT( nullptr );
   rt_velocity_cmd_.writeFromNonRT( nullptr );
   input_seq_counter_.store( 0 );
@@ -303,7 +303,7 @@ rclcpp_action::GoalResponse GripperPositionEffortController::goal_callback(
 rclcpp_action::CancelResponse
 GripperPositionEffortController::cancel_callback( std::shared_ptr<GoalHandle> goal_handle )
 {
-  const auto active_goal = load_goal_slot( rt_active_goal_ );
+  const auto active_goal = rt_active_goal_.load();
   if ( !active_goal || active_goal->gh_ != goal_handle ) {
     return rclcpp_action::CancelResponse::REJECT;
   }
@@ -341,7 +341,7 @@ void GripperPositionEffortController::accepted_callback( std::shared_ptr<GoalHan
 
   auto rt_goal = std::make_shared<RealtimeGoalHandle>( goal_handle );
   rt_goal->execute();
-  store_goal_slot( rt_active_goal_, rt_goal );
+  rt_active_goal_.store( rt_goal );
 
   goal_handle_timer_.reset();
   goal_handle_timer_ =
@@ -356,7 +356,7 @@ void GripperPositionEffortController::preempt_active_goal( const std::string &re
   // throttled-log pattern used elsewhere in the controller. runNonRealtime() is NOT
   // called — it would take the wrapper's mutex; the wall_timer flushes the terminal
   // flag on its next tick, and non-RT callers explicitly call flush_previous_goal_if_any.
-  const auto active_goal = load_goal_slot( rt_active_goal_ );
+  const auto active_goal = rt_active_goal_.load();
   if ( active_goal ) {
     RCLCPP_INFO( get_node()->get_logger(), "Preempting active GripperCommand goal: %s",
                  reason.c_str() );
@@ -371,29 +371,16 @@ void GripperPositionEffortController::clear_active_goal()
 {
   // Park the active goal in previous_rt_goal_ so its bound wall_timer can still flush
   // the terminal flag. The timer is reset only in accepted_callback / on_deactivate.
-  store_goal_slot( previous_rt_goal_, exchange_goal_slot( rt_active_goal_, nullptr ) );
+  previous_rt_goal_.store( rt_active_goal_.exchange( nullptr ) );
 }
 
 void GripperPositionEffortController::flush_previous_goal_if_any()
 {
-  auto handle = exchange_goal_slot( previous_rt_goal_, nullptr );
+  auto handle = previous_rt_goal_.exchange( nullptr );
   if ( handle ) {
     handle->runNonRealtime();
   }
 }
-
-void GripperPositionEffortController::store_goal_slot( RealtimeGoalHandlePtr &slot,
-                                                       RealtimeGoalHandlePtr handle )
-{ std::atomic_store( &slot, std::move( handle ) ); }
-
-GripperPositionEffortController::RealtimeGoalHandlePtr
-GripperPositionEffortController::load_goal_slot( const RealtimeGoalHandlePtr &slot )
-{ return std::atomic_load( &slot ); }
-
-GripperPositionEffortController::RealtimeGoalHandlePtr
-GripperPositionEffortController::exchange_goal_slot( RealtimeGoalHandlePtr &slot,
-                                                     RealtimeGoalHandlePtr handle )
-{ return std::atomic_exchange( &slot, std::move( handle ) ); }
 
 void GripperPositionEffortController::clear_pending_action_command()
 {
@@ -549,13 +536,13 @@ GripperPositionEffortController::update( const rclcpp::Time &time, const rclcpp:
 
   // ----- Action goal monitoring -----
   // Read AFTER arbitration so a topic-preempted goal isn't treated as active here.
-  auto active_goal = load_goal_slot( rt_active_goal_ );
+  auto active_goal = rt_active_goal_.load();
   if ( active_goal ) {
     const double error_position = target_.position - current_position;
     check_for_success( time, error_position, current_position, current_velocity, current_effort );
 
     // check_for_success may have terminated the goal — re-check before publishing feedback.
-    active_goal = load_goal_slot( rt_active_goal_ );
+    active_goal = rt_active_goal_.load();
     if ( active_goal ) {
       auto feedback = std::make_shared<GripperCommandAction::Feedback>();
       feedback->position = current_position;
@@ -625,7 +612,7 @@ void GripperPositionEffortController::check_for_success( const rclcpp::Time &tim
                                                          double current_velocity,
                                                          double current_effort )
 {
-  const auto active_goal = load_goal_slot( rt_active_goal_ );
+  const auto active_goal = rt_active_goal_.load();
   if ( !active_goal )
     return;
 

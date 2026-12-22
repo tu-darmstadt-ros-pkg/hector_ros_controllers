@@ -89,13 +89,6 @@ private:
   void check_for_success( const rclcpp::Time &time, double error_position, double current_position,
                           double current_velocity, double current_effort );
 
-  // Lock-free accessors for goal-handle slots (touched from both RT and non-RT).
-  // std::atomic_store/load/exchange on shared_ptr (correct in C++17, deprecated in C++20).
-  static void store_goal_slot( RealtimeGoalHandlePtr &slot, RealtimeGoalHandlePtr handle );
-  static RealtimeGoalHandlePtr load_goal_slot( const RealtimeGoalHandlePtr &slot );
-  static RealtimeGoalHandlePtr exchange_goal_slot( RealtimeGoalHandlePtr &slot,
-                                                   RealtimeGoalHandlePtr handle );
-
   // Continues integrating the cached velocity message if it's still within the watchdog
   // window. Used by the NONE arbitration branch.
   bool continue_velocity_integration_if_within_watchdog( const rclcpp::Time &time,
@@ -123,12 +116,12 @@ private:
 
   // Action server
   rclcpp_action::Server<GripperCommandAction>::SharedPtr action_server_;
-  // Currently-active goal. Access ONLY via {store,load,exchange}_goal_slot.
-  RealtimeGoalHandlePtr rt_active_goal_;
+  // Currently-active goal, touched from both RT and non-RT.
+  std::atomic<RealtimeGoalHandlePtr> rt_active_goal_;
   // Most-recently-cleared goal, kept alive so the wall_timer can flush its deferred
   // terminal flag (succeed/abort/canceled set in RT) before the next accept replaces
-  // the timer. Access ONLY via {store,load,exchange}_goal_slot.
-  RealtimeGoalHandlePtr previous_rt_goal_;
+  // the timer.
+  std::atomic<RealtimeGoalHandlePtr> previous_rt_goal_;
   rclcpp::TimerBase::SharedPtr goal_handle_timer_;
   rclcpp::Duration action_monitor_period_;
   rclcpp::Time last_movement_time_;
