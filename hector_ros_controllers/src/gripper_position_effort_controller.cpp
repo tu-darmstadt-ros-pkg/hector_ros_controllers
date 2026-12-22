@@ -352,10 +352,10 @@ void GripperPositionEffortController::accepted_callback( std::shared_ptr<GoalHan
 void GripperPositionEffortController::preempt_active_goal( const std::string &reason )
 {
   // Callable from both non-RT and RT (topic-driven preemption in update()). Goal-slot
-  // access is lock-free; the formatting/allocation here are not hard-RT but match the
-  // throttled-log pattern used elsewhere in the controller. runNonRealtime() is NOT
-  // called — it would take the wrapper's mutex; the wall_timer flushes the terminal
-  // flag on its next tick, and non-RT callers explicitly call flush_previous_goal_if_any.
+  // access takes a short internal lock in std::atomic<shared_ptr>; the formatting/allocation here
+  // are not hard-RT but match the throttled-log pattern used elsewhere in the controller.
+  // runNonRealtime() is NOT called — it would take the wrapper's mutex; the wall_timer flushes the
+  // terminal flag on its next tick, and non-RT callers explicitly call flush_previous_goal_if_any.
   const auto active_goal = rt_active_goal_.load();
   if ( active_goal ) {
     RCLCPP_INFO( get_node()->get_logger(), "Preempting active GripperCommand goal: %s",

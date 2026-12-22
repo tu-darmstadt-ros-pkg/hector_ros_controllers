@@ -24,7 +24,7 @@ A **safety layer for joint position commands**, usable both
 
     * *Chained mode*: consumes reference interfaces from an upstream controller.
     * *Non-chained mode*: acts as a position controller driven by `Float64MultiArray` on `~/commands`. A message whose length is not exactly the joint count is dropped whole and the previous reference kept — a prefix would leave the joints it does not name on an older command's targets.
-* **Continuous joint handling**: a new target for a continuous joint takes the shortest path, a reference that keeps moving keeps its turns even when it runs more than half a turn ahead, and the command integrates freely while the hardware reports wrapped angles.
+* **Continuous joint handling**: the first valid reference after initialization or reference loss takes the shortest path, later references keep their accumulated turns even when they run more than half a turn ahead of the command, and the command integrates freely while the hardware reports wrapped angles.
 * **Joint limit enforcement**: the reference is clamped to the URDF limits, and the QP brakes into them along a discrete braking envelope so a limit is approached, not overshot.
 * **Self-collision avoidance by velocity damper (dual active-set QP)**: rather than scaling the whole command down, each cycle solves a small dense QP over joint velocities that tracks the desired velocity subject to
     * per-joint velocity and acceleration boxes (`acceleration_limits`, `deceleration_scale`),
@@ -185,6 +185,7 @@ Converts **velocity references** into **position commands** for joint hardware. 
 * **Feedforward integration with PD velocity tracking:**
     * Integrates velocity commands into a desired position trajectory.
     * The desired position leads the measured one by at most `max_position_lead`, so a blocked joint keeps pushing without winding its target up.
+    * Continuous joints must report unwrapped multi-turn positions, the target is compared with the measurement directly.
     * A proportional term corrects for velocity tracking error (commanded vs actual).
     * A derivative term damps acceleration to prevent overshoot and oscillation.
 * **Velocity clamping:**

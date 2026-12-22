@@ -43,8 +43,8 @@ using CmdType = std_msgs::msg::Float64MultiArray;
  * "interface_type" selects joint positions or joint velocities. Velocity demands are
  * consumed every cycle and expire after "velocity_command_timeout".
  *
- * - Enforces joint position/velocity limits; a new continuous target takes the shortest
- *   path, a moving one keeps its turns.
+ * - Enforces joint position/velocity limits; the first continuous reference after none takes
+ *   the shortest path, later ones keep their turns.
  * - Optional self-collision check via CollisionChecker (URDF + SRDF).
  * - Optional current-limit control (stiff/compliant) toggled by service.
  *   - Assumes actuator uses current values as limits in position control mode.
