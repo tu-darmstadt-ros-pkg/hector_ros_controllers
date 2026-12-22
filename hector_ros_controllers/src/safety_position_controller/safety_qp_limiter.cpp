@@ -234,11 +234,12 @@ void QpCollisionConstraints::reserve( const Eigen::Index capacity, const Eigen::
 {
   normals_.resize( capacity, n );
   distances_.resize( capacity );
+  paddings_.resize( capacity );
   size_ = 0;
 }
 
 bool QpCollisionConstraints::push( const Eigen::Ref<const Eigen::VectorXd> &normal,
-                                   const double distance )
+                                   const double distance, const double padding )
 {
   assert( normal.size() == normals_.cols() );
   if ( size_ == distances_.size() ) {
@@ -246,6 +247,7 @@ bool QpCollisionConstraints::push( const Eigen::Ref<const Eigen::VectorXd> &norm
   }
   normals_.row( size_ ) = normal.transpose();
   distances_[size_] = distance;
+  paddings_[size_] = padding;
   ++size_;
   return true;
 }
@@ -392,7 +394,7 @@ const SafetyQpResult &SafetyQpLimiter::solve( const SafetyQpInput &input )
   bool crawl = false;
   if ( params_.contact_crawl_speed > 0.0 ) {
     for ( Eigen::Index k = 0; k < collisions.size(); ++k ) {
-      if ( collisions.distance( k ) <= params_.d_pad ) {
+      if ( collisions.distance( k ) <= collisions.padding( k ) ) {
         crawl = true;
         break;
       }
@@ -405,19 +407,21 @@ const SafetyQpResult &SafetyQpLimiter::solve( const SafetyQpInput &input )
   // ---- Rows [n, n+M): collision velocity dampers ----
   const Eigen::Index cc =
       std::min( collisions.size(), static_cast<Eigen::Index>( params_.max_collision_constraints ) );
-  const double zone_width = params_.d_zone - params_.d_pad;
   for ( Eigen::Index k = 0; k < cc; ++k ) {
     const Eigen::Index row = ni + k;
     const double distance = collisions.distance( k );
+    const double padding = collisions.padding( k );
+    assert( padding <= params_.d_pad );
     C_.row( row ) = collisions.normal( k );
-    // Damper: g^T v >= -xi * (d - d_pad) / (d_zone - d_pad); capped push-out when
+    // Damper: g^T v >= -xi * (d - pad) / (d_zone - pad); capped push-out when
     // penetrating. The approach speed is ALSO bounded by the braking envelope that can
     // still stop at the padding (the damper alone admits speeds the acceleration limits
     // cannot brake from): effective deceleration of g^T v <= sum_i |g_i| * a_dec_i.
-    const double damper_rhs = -params_.damper_xi * ( distance - params_.d_pad ) / zone_width;
+    const double damper_rhs =
+        -params_.damper_xi * ( distance - padding ) / ( params_.d_zone - padding );
     const double a_pair = C_.row( row ).cwiseAbs().dot( params_.a_dec.transpose() );
     const double braking_rhs =
-        -positionLimitBound( distance - params_.d_pad, std::max( a_pair, 1e-9 ), dt );
+        -positionLimitBound( distance - padding, std::max( a_pair, 1e-9 ), dt );
     l_[row] = std::min( std::max( damper_rhs, braking_rhs ), params_.max_repulsion_speed );
     u_[row] = kInf;
   }
@@ -437,10 +441,11 @@ const SafetyQpResult &SafetyQpLimiter::solve( const SafetyQpInput &input )
     // so 2b stays feasible up to transient acceleration-box conflicts, while
     // tangential/outward escape motion remains possible.
     Eigen::Index k_deep = cc;
-    double d_deep = std::numeric_limits<double>::max();
+    double clearance_deep = std::numeric_limits<double>::max();
     for ( Eigen::Index k = 0; k < cc; ++k ) {
-      if ( l_[ni + k] > 0.0 && collisions.distance( k ) < d_deep ) {
-        d_deep = collisions.distance( k );
+      const double clearance = collisions.distance( k ) - collisions.padding( k );
+      if ( l_[ni + k] > 0.0 && clearance < clearance_deep ) {
+        clearance_deep = clearance;
         k_deep = k;
       }
     }

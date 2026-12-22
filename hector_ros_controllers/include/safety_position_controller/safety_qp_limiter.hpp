@@ -23,11 +23,12 @@ struct SafetyQpParams {
   Eigen::VectorXd a_acc; ///< per-joint acceleration limits (increasing |v|) [rad/s^2]
   Eigen::VectorXd a_dec; ///< per-joint deceleration limits (decreasing |v|) [rad/s^2], >= a_acc
 
-  // Collision velocity damper (Faverjon-Tournassoud): g^T v >= -xi * (d - d_pad)/(d_zone - d_pad)
+  // Collision velocity damper (Faverjon-Tournassoud): g^T v >= -xi * (d - pad)/(d_zone - pad)
+  // with pad the padding of that pair
   double damper_xi{ 2.0 }; ///< damper gain [1/s]: max approach speed at the outer zone edge
-  double d_pad{ 0.01 };    ///< collision padding [m] (distance <= d_pad counts as collision)
+  double d_pad{ 0.01 };    ///< largest padding a collision pair may keep [m]
   double d_zone{ 0.05 };   ///< outer safety zone [m] (damper inactive beyond this)
-  double max_repulsion_speed{ 0.05 }; ///< cap on the damper RHS when d < d_pad (push-out) [m/s]
+  double max_repulsion_speed{ 0.05 }; ///< cap on the damper RHS when d < pad (push-out) [m/s]
 
   /// Velocity clamp [rad/s] while any collision pair is inside the padding. Tangential
   /// sliding on curved geometry sinks the true distance ~quadratically with speed
@@ -49,20 +50,23 @@ public:
 
   void clear() { size_ = 0; }
 
+  /// @param padding clearance this pair keeps [m], at most SafetyQpParams::d_pad
   /// @return false (nothing stored) if the storage is full
   /// @pre @p normal has size n
-  bool push( const Eigen::Ref<const Eigen::VectorXd> &normal, double distance );
+  bool push( const Eigen::Ref<const Eigen::VectorXd> &normal, double distance, double padding );
 
   Eigen::Index size() const { return size_; }
   bool empty() const { return size_ == 0; }
   auto normal( const Eigen::Index k ) const { return normals_.row( k ); }
   double distance( const Eigen::Index k ) const { return distances_[k]; }
+  double padding( const Eigen::Index k ) const { return paddings_[k]; }
   auto normals() const { return normals_.topRows( size_ ); } ///< one per row
   auto distances() const { return distances_.head( size_ ); }
 
 private:
   Eigen::MatrixXd normals_;
   Eigen::VectorXd distances_;
+  Eigen::VectorXd paddings_;
   Eigen::Index size_{ 0 };
 };
 
@@ -108,7 +112,7 @@ struct SafetyQpResult {
  *   - velocity limits            -v_max <= v <= v_max
  *   - acceleration limits        v_prev - a*dt <= v <= v_prev + a*dt (asymmetric acc/dec)
  *   - position limit braking     |v| <= sqrt(2 * a_dec * dist_to_limit)
- *   - collision velocity dampers g_k^T v >= -xi * (d_k - d_pad)/(d_zone - d_pad)
+ *   - collision velocity dampers g_k^T v >= -xi * (d_k - pad_k)/(d_zone - pad_k)
  *
  * Instead of stopping at obstacles, the solution slides tangentially along the active
  * constraints ("flow around"). If the QP is infeasible or the solver fails, the result

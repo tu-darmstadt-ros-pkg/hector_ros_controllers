@@ -82,6 +82,7 @@ public:
   /// joint_v_index). The gradient pointer must stay valid until step() returns.
   struct PairCandidate {
     double distance{ 0.0 };
+    double padding{ 0.0 };
     const Eigen::VectorXd *gradient{ nullptr };
     std::size_t pair_index{ 0 };
   };
@@ -123,7 +124,9 @@ public:
    * desired velocity toward the (leashed) reference, position-limit, deviation and
    * tracking-leash boxes, park hold/resume.
    * @param reference raw reference per joint (non-finite entries demand zero velocity);
-   * velocities in velocity mode; continuous position targets take the shortest path
+   * velocities in velocity mode. A continuous position target takes the shortest path
+   * when it appears and keeps its turns while it moves, so a reference running ahead by
+   * more than half a turn is not mirrored to the other side
    * @param measured measured positions per joint
    * @param bypass_active relaxes position limits and drops the deviation boxes
    * @param period time this cycle covers [s]: the QP's step, the integration and the
@@ -201,6 +204,8 @@ private:
   Eigen::VectorXd normal_;               ///< projected gradient of the candidate being assembled
   std::vector<double> reference_;        ///< this cycle's reference (park latch source)
   std::vector<double> parked_reference_; ///< reference snapshot latched at park time
+  /// Continuous references in cmd_'s frame, NaN until a reference appears
+  std::vector<double> unwrapped_reference_;
   std::vector<std::size_t> constraint_pair_indices_;
 };
 

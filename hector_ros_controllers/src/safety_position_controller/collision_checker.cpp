@@ -39,18 +39,24 @@ struct CollisionChecker::SafetyZoneDistanceCallback : coal::DistanceCallBackBase
   // Inputs (set before each broadphase scan)
   const pinocchio::GeometryModel *geom_model_ptr{ nullptr };
   pinocchio::GeometryData *geom_data_ptr{ nullptr };
+  const std::vector<double> *pair_paddings{ nullptr };
+  double max_padding{ 0.0 };
   double safety_zone_threshold{ 0.0 };
 
   // Outputs (filled during traversal)
-  double global_min_distance{ std::numeric_limits<double>::max() };
+  double min_distance{ std::numeric_limits<double>::max() };
   std::size_t min_distance_pair{ 0 };
+  double min_clearance{ std::numeric_limits<double>::max() };
+  std::size_t min_clearance_pair{ 0 };
   std::vector<std::size_t> safety_zone_indices;
   std::vector<std::size_t> visited_indices; ///< pairs the traversal actually evaluated
 
   void init() override
   {
-    global_min_distance = std::numeric_limits<double>::max();
+    min_distance = std::numeric_limits<double>::max();
     min_distance_pair = 0;
+    min_clearance = std::numeric_limits<double>::max();
+    min_clearance_pair = 0;
     safety_zone_indices.clear();
     visited_indices.clear();
   }
@@ -92,20 +98,27 @@ struct CollisionChecker::SafetyZoneDistanceCallback : coal::DistanceCallBackBase
     visited_indices.push_back( k );
 
     // Update outputs
-    if ( d < global_min_distance ) {
-      global_min_distance = d;
+    if ( d < min_distance ) {
+      min_distance = d;
       min_distance_pair = k;
+    }
+    const double clearance = d - ( *pair_paddings )[k];
+    if ( clearance < min_clearance ) {
+      min_clearance = clearance;
+      min_clearance_pair = k;
     }
 
     if ( safety_zone_threshold > 0.0 && d < safety_zone_threshold ) {
       safety_zone_indices.push_back( k );
     }
 
-    // Set the AABB pruning bound: the tree skips subtrees whose AABB lower
-    // bound exceeds dist. We need both the global minimum AND all safety zone
-    // pairs, so the bound must be max(global_min, safety_zone_threshold).
-    dist = ( safety_zone_threshold > 0.0 ) ? std::max( global_min_distance, safety_zone_threshold )
-                                           : global_min_distance;
+    // Set the AABB pruning bound: the tree skips subtrees whose AABB lower bound exceeds
+    // dist. A pair closer to its padding than min_clearance is closer than
+    // min_clearance + max_padding, which also bounds min_distance, and every safety zone
+    // pair is needed too.
+    const double closer_bound = min_clearance + max_padding;
+    dist = ( safety_zone_threshold > 0.0 ) ? std::max( closer_bound, safety_zone_threshold )
+                                           : closer_bound;
 
     return false; // never stop early — we need ALL safety zone pairs
   }
@@ -167,6 +180,9 @@ bool CollisionChecker::initFromXml( const std::string &urdf_xml, const std::stri
     // Filter collision pairs based on controlled joints
     filterCollisionPairs( controlled_joints );
     nearest_points_fresh_.assign( geom_model_.collisionPairs.size(), false );
+    link_pair_paddings_.assign( geom_model_.collisionPairs.size(),
+                                std::numeric_limits<double>::quiet_NaN() );
+    pair_paddings_.assign( geom_model_.collisionPairs.size(), collision_padding_ );
 
     // A cached result from a previous model must not survive re-initialization.
     invalidateCache();
@@ -296,6 +312,7 @@ const CollisionResult &CollisionChecker::unsafeResult()
     CollisionResult r;
     r.in_collision = true;
     r.min_distance = 0.0;
+    r.min_clearance = 0.0;
     return r;
   }();
   return kUnsafe;
@@ -370,8 +387,10 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
   // (benchmarked: 84 us vs 116 us for the broadphase path).
   std::fill( nearest_points_fresh_.begin(), nearest_points_fresh_.end(), false );
 
-  double global_min_distance = std::numeric_limits<double>::max();
+  double min_distance = std::numeric_limits<double>::max();
   std::size_t min_distance_pair = 0;
+  double min_clearance = std::numeric_limits<double>::max();
+  std::size_t min_clearance_pair = 0;
   bool has_safety_zone_pairs = false;
   std::vector<std::size_t> &safety_zone_indices = safety_zone_indices_; // capacity reused
   safety_zone_indices.clear();
@@ -383,13 +402,17 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
     SafetyZoneDistanceCallback &callback = *distance_callback_;
     callback.geom_model_ptr = &geom_model_;
     callback.geom_data_ptr = &geom_data_;
+    callback.pair_paddings = &pair_paddings_;
+    callback.max_padding = collision_padding_;
     callback.safety_zone_threshold = safety_zone_threshold;
     callback.init();
 
     broadphase_manager_->getManager().distance( &callback );
 
-    global_min_distance = callback.global_min_distance;
+    min_distance = callback.min_distance;
     min_distance_pair = callback.min_distance_pair;
+    min_clearance = callback.min_clearance;
+    min_clearance_pair = callback.min_clearance_pair;
     safety_zone_indices.assign( callback.safety_zone_indices.begin(),
                                 callback.safety_zone_indices.end() );
     has_safety_zone_pairs = !safety_zone_indices.empty();
@@ -403,15 +426,18 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
     pinocchio::computeDistances( geom_model_, geom_data_ );
 
     for ( std::size_t k = 0; k < geom_model_.collisionPairs.size(); ++k ) {
-      auto &dres = geom_data_.distanceResults[k];
-      knownOrPenetrating( dres );
+      const double d = knownOrPenetrating( geom_data_.distanceResults[k] );
 
-      if ( dres.min_distance < global_min_distance ) {
-        global_min_distance = dres.min_distance;
+      if ( d < min_distance ) {
+        min_distance = d;
         min_distance_pair = k;
       }
+      if ( clearance( k ) < min_clearance ) {
+        min_clearance = clearance( k );
+        min_clearance_pair = k;
+      }
 
-      if ( safety_zone_threshold > 0.0 && dres.min_distance < safety_zone_threshold ) {
+      if ( safety_zone_threshold > 0.0 && d < safety_zone_threshold ) {
         has_safety_zone_pairs = true;
         safety_zone_indices.push_back( k );
       }
@@ -423,22 +449,30 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
 
   // Written in place: the latched result keeps its storage across checks.
   CollisionResult &result = last_collision_result_;
-  result.in_collision = ( global_min_distance <= collision_padding_ );
-  result.min_distance = global_min_distance;
-  result.min_distance_pair_index = ( global_min_distance != std::numeric_limits<double>::max() )
-                                       ? min_distance_pair
-                                       : std::numeric_limits<std::size_t>::max();
+  result.in_collision = ( min_clearance <= 0.0 );
+  result.min_distance = min_distance;
+  result.min_clearance = min_clearance;
+  if ( min_clearance != std::numeric_limits<double>::max() ) {
+    result.min_distance_padding = pair_paddings_[min_distance_pair];
+    result.min_distance_pair_index = min_distance_pair;
+    result.min_clearance_padding = pair_paddings_[min_clearance_pair];
+    result.min_clearance_pair_index = min_clearance_pair;
+  } else {
+    result.min_distance_padding = collision_padding_;
+    result.min_distance_pair_index = std::numeric_limits<std::size_t>::max();
+    result.min_clearance_padding = collision_padding_;
+    result.min_clearance_pair_index = std::numeric_limits<std::size_t>::max();
+  }
 
   // Over the budget ends only at half of it, so a count flickering around it warns once
   bool over_budget = over_pair_budget_ && safety_zone_indices.size() > max_safety_zone_pairs_ / 2;
   // Compute per-pair distance gradients (lazy: only if pairs actually exist in safety zone)
   if ( has_safety_zone_pairs ) {
-    // Sort by distance ascending; cap to the closest max_safety_zone_pairs_ (0 = unlimited)
+    // Sort by clearance ascending; cap to the closest max_safety_zone_pairs_ (0 = unlimited)
     // so downstream constraint building and gradient computation stay bounded.
     std::sort( safety_zone_indices.begin(), safety_zone_indices.end(),
                [this]( const std::size_t a, const std::size_t b ) {
-                 return geom_data_.distanceResults[a].min_distance <
-                        geom_data_.distanceResults[b].min_distance;
+                 return clearance( a ) < clearance( b );
                } );
     if ( max_safety_zone_pairs_ > 0 && safety_zone_indices.size() > max_safety_zone_pairs_ ) {
       // Over budget: keep the closest pair of each DISTINCT link pair first, then refill
@@ -473,11 +507,10 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
       if ( primaries.size() > max_safety_zone_pairs_ ) {
         primaries.resize( max_safety_zone_pairs_ );
       }
-      // Restore the sorted-by-distance contract after the primary/duplicate split
+      // Restore the sorted-by-clearance contract after the primary/duplicate split
       std::sort( primaries.begin(), primaries.end(),
                  [this]( const std::size_t a, const std::size_t b ) {
-                   return geom_data_.distanceResults[a].min_distance <
-                          geom_data_.distanceResults[b].min_distance;
+                   return clearance( a ) < clearance( b );
                  } );
       // A folded pose stays over the budget for good, so only the crossing is news
       if ( !over_pair_budget_ ) {
@@ -494,10 +527,8 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
       // Dropped pairs are always farther than every kept pair; one inside the
       // braking-critical band means the budget is genuinely too small — make it loud.
       constexpr double kCriticalBand = 0.02; // [m] beyond the padding
-      const double critical_distance = collision_padding_ + kCriticalBand;
       for ( const std::size_t k : safety_zone_indices ) {
-        const double d = geom_data_.distanceResults[k].min_distance;
-        if ( d >= critical_distance ) {
+        if ( clearance( k ) >= kCriticalBand ) {
           break; // sorted ascending — nothing critical beyond this point
         }
         if ( std::find( primaries.begin(), primaries.end(), k ) == primaries.end() ) {
@@ -506,7 +537,8 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
               node_->get_logger(), *node_->get_clock(), 5000,
               "Collision pair budget too small: dropped pair '%s'<->'%s' at d=%.4f m is "
               "inside the braking-critical band (< %.4f m). Increase the pair budget!",
-              name_a.c_str(), name_b.c_str(), d, critical_distance );
+              name_a.c_str(), name_b.c_str(), geom_data_.distanceResults[k].min_distance,
+              pair_paddings_[k] + kCriticalBand );
           break;
         }
       }
@@ -524,6 +556,7 @@ const CollisionResult &CollisionChecker::checkCollisionQ( const Eigen::VectorXd 
     CollisionResult::PairInfo &info = result.safety_zone_pairs[i];
     info.pair_index = k;
     info.distance = geom_data_.distanceResults[k].min_distance;
+    info.padding = pair_paddings_[k];
     computePairGradient( k, info.gradient );
   }
   return result;
@@ -553,7 +586,49 @@ void CollisionChecker::updateCollisionPadding( const double collision_padding )
     // The cached result classified in_collision under the old padding.
     invalidateCache();
     collision_padding_ = collision_padding;
+    updatePairPaddings();
   }
+}
+
+std::size_t CollisionChecker::setLinkPairPadding( const std::string &link_a,
+                                                  const std::string &link_b, const double padding )
+{
+  const auto link_of = [this]( const pinocchio::GeomIndex g ) -> const std::string & {
+    return model_.frames[geom_model_.geometryObjects[g].parentFrame].name;
+  };
+  std::size_t matched = 0;
+  for ( std::size_t k = 0; k < geom_model_.collisionPairs.size(); ++k ) {
+    const auto &cp = geom_model_.collisionPairs[k];
+    const std::string &first = link_of( cp.first );
+    const std::string &second = link_of( cp.second );
+    if ( ( first == link_a && second == link_b ) || ( first == link_b && second == link_a ) ) {
+      link_pair_paddings_[k] = padding;
+      ++matched;
+    }
+  }
+  updatePairPaddings();
+  return matched;
+}
+
+void CollisionChecker::clearLinkPairPaddings()
+{
+  std::fill( link_pair_paddings_.begin(), link_pair_paddings_.end(),
+             std::numeric_limits<double>::quiet_NaN() );
+  updatePairPaddings();
+}
+
+double CollisionChecker::pairPadding( const std::size_t pair_index ) const
+{ return pair_paddings_.at( pair_index ); }
+
+void CollisionChecker::updatePairPaddings()
+{
+  for ( std::size_t k = 0; k < pair_paddings_.size(); ++k ) {
+    const double padding = link_pair_paddings_[k];
+    pair_paddings_[k] =
+        std::isnan( padding ) ? collision_padding_ : std::min( padding, collision_padding_ );
+  }
+  // The cached result classified in_collision under the old paddings
+  invalidateCache();
 }
 
 void CollisionChecker::updateCollisionCacheEpsilon( const double epsilon )

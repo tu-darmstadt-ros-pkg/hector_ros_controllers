@@ -14,6 +14,7 @@ bool collision_check_enabled   # true if check_self_collisions param is on
 
 # Collision diagnostics
 float64 min_collision_distance       # current minimum collision distance [m]
+float64 min_collision_distance_padding  # padding of the pair at that distance [m]
 uint32 num_pairs_in_safety_zone      # number of collision pairs in the safety zone
 
 # Manipulability index (Yoshikawa w = sqrt(det(J*J^T)), 0 = singular)

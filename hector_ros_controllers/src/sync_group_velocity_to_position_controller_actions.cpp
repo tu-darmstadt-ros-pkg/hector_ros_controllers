@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "rclcpp/logging.hpp"
+#include "safety_position_controller/joint_info.hpp"
 
 namespace sync_group_velocity_to_position_controller
 {
@@ -14,6 +15,15 @@ namespace sync_group_velocity_to_position_controller
 // ---------------------------------------------------------------------------
 // Action helpers
 // ---------------------------------------------------------------------------
+
+double SyncGroupVelocityToPositionController::nearest_target( size_t joint_idx, double from,
+                                                              double target ) const
+{
+  if ( !joint_continuous_[joint_idx] ) {
+    return target;
+  }
+  return from + safety_position_controller::get_signed_distance( from, target );
+}
 
 std::string SyncGroupVelocityToPositionController::start_group_action(
     const std::string &group_name, const std::vector<double> &target_positions_per_joint,
@@ -31,7 +41,7 @@ std::string SyncGroupVelocityToPositionController::start_group_action(
   // an in-flight goal's RT command/state. Without this, a second client could
   // silently hijack the first goal and the first monitor thread would report
   // success for the wrong motion.
-  if ( group_action_states_[group_idx].load() == GroupActionState::EXECUTING ) {
+  if ( group_action_states_[group_idx].load() != GroupActionState::IDLE ) {
     return "Group '" + group_name + "' is already executing";
   }
 
@@ -46,7 +56,6 @@ std::string SyncGroupVelocityToPositionController::start_group_action(
   GroupActionCommand cmd;
   cmd.active = true;
   cmd.start_time = get_node()->now();
-  cmd.target_position = target_positions_per_joint.front(); // for feedback
 
   for ( size_t i = 0; i < group_joint_indices.size(); i++ ) {
     const size_t idx = group_joint_indices[i];
@@ -57,12 +66,15 @@ std::string SyncGroupVelocityToPositionController::start_group_action(
     if ( std::isnan( start ) ) {
       return "Joint " + joints_[idx] + " has invalid position state";
     }
-    cmd.joint_profiles.push_back(
-        TrapezoidalProfile::compute( start, target_positions_per_joint[i], max_vel, max_accel ) );
+    cmd.joint_profiles.push_back( TrapezoidalProfile::compute(
+        start, nearest_target( idx, start, target_positions_per_joint[i] ), max_vel, max_accel ) );
   }
+  cmd.target_position = cmd.joint_profiles.front().target_position; // for feedback
 
-  group_action_states_[group_idx].store( GroupActionState::EXECUTING );
+  monitor_group_action_cmds_[group_idx] = cmd;
+  // Written before EXECUTING so a cycle never runs the previous goal's command
   rt_group_action_cmds_[group_idx].writeFromNonRT( cmd );
+  group_action_states_[group_idx].store( GroupActionState::EXECUTING );
   return {};
 }
 
@@ -104,12 +116,11 @@ void SyncGroupVelocityToPositionController::monitor_group_actions(
         all_done = false;
       }
 
-      // Compute progress
-      const auto *cmd_ptr = rt_group_action_cmds_[gi].readFromRT();
-      if ( cmd_ptr && cmd_ptr->active && !cmd_ptr->joint_profiles.empty() ) {
-        const double elapsed = ( get_node()->now() - cmd_ptr->start_time ).seconds();
+      const auto &cmd = monitor_group_action_cmds_[gi];
+      if ( cmd.active && !cmd.joint_profiles.empty() ) {
+        const double elapsed = ( get_node()->now() - cmd.start_time ).seconds();
         double max_total = 0.0;
-        for ( const auto &prof : cmd_ptr->joint_profiles ) {
+        for ( const auto &prof : cmd.joint_profiles ) {
           max_total = std::max( max_total, prof.total_time );
         }
         const double progress = ( max_total > 0.0 ) ? std::min( elapsed / max_total, 1.0 ) : 1.0;
@@ -155,10 +166,16 @@ rclcpp_action::GoalResponse SyncGroupVelocityToPositionController::handle_drive_
                  goal->group_name.c_str() );
     return rclcpp_action::GoalResponse::REJECT;
   }
+  if ( !std::isfinite( goal->target_position ) || !std::isfinite( goal->max_velocity ) ||
+       !std::isfinite( goal->max_acceleration ) ) {
+    RCLCPP_WARN( get_node()->get_logger(), "DriveFlipperGroup: rejecting non-finite goal values" );
+    return rclcpp_action::GoalResponse::REJECT;
+  }
   // Refuse to overlap an in-flight goal. The client must cancel the current
   // goal first; otherwise we'd silently hijack it and the first goal handle
-  // would later receive a misleading result.
-  if ( group_action_states_[group_index_it->second].load() == GroupActionState::EXECUTING ) {
+  // would later receive a misleading result. A finished group stays reserved
+  // until its monitor has released it to IDLE.
+  if ( group_action_states_[group_index_it->second].load() != GroupActionState::IDLE ) {
     RCLCPP_WARN( get_node()->get_logger(),
                  "DriveFlipperGroup: group '%s' already executing; rejecting overlapping goal",
                  goal->group_name.c_str() );
@@ -257,6 +274,10 @@ rclcpp_action::GoalResponse SyncGroupVelocityToPositionController::handle_sync_g
     const rclcpp_action::GoalUUID & /*uuid*/,
     std::shared_ptr<const SyncFlipperGroupAction::Goal> goal )
 {
+  if ( !std::isfinite( goal->max_velocity ) || !std::isfinite( goal->max_acceleration ) ) {
+    RCLCPP_WARN( get_node()->get_logger(), "SyncFlipperGroup: rejecting non-finite goal values" );
+    return rclcpp_action::GoalResponse::REJECT;
+  }
   const auto &names = goal->group_names;
   if ( names.empty() ) {
     if ( group_names_.empty() ) {
@@ -278,7 +299,7 @@ rclcpp_action::GoalResponse SyncGroupVelocityToPositionController::handle_sync_g
   for ( const auto &name : check_names ) {
     const auto it = group_index_map_.find( name );
     if ( it != group_index_map_.end() &&
-         group_action_states_[it->second].load() == GroupActionState::EXECUTING ) {
+         group_action_states_[it->second].load() != GroupActionState::IDLE ) {
       RCLCPP_WARN( get_node()->get_logger(),
                    "SyncFlipperGroup: group '%s' already executing; rejecting overlapping goal",
                    name.c_str() );
@@ -334,12 +355,16 @@ void SyncGroupVelocityToPositionController::handle_sync_accepted(
     const auto &group_joint_indices = group_it->second;
     target_group_indices.push_back( group_index_it->second );
 
-    // Compute average position
+    // Average around the first valid joint so continuous joints meet the short way
+    double reference = std::numeric_limits<double>::quiet_NaN();
     double sum = 0.0;
     size_t valid_count = 0;
     for ( size_t idx : group_joint_indices ) {
       if ( idx < positions.size() && !std::isnan( positions[idx] ) ) {
-        sum += positions[idx];
+        if ( std::isnan( reference ) ) {
+          reference = positions[idx];
+        }
+        sum += nearest_target( idx, reference, positions[idx] ) - reference;
         valid_count++;
       }
     }
@@ -349,7 +374,7 @@ void SyncGroupVelocityToPositionController::handle_sync_accepted(
       return;
     }
 
-    const double avg = sum / static_cast<double>( valid_count );
+    const double avg = reference + sum / static_cast<double>( valid_count );
     group_avg_positions.push_back( avg );
 
     // Each joint in this group drives to the group average
@@ -400,8 +425,10 @@ void SyncGroupVelocityToPositionController::handle_sync_accepted(
           for ( size_t g = 0; g < target_groups.size(); g++ ) {
             for ( size_t idx : groups_[target_groups[g]] ) {
               if ( idx < fb_positions.size() && !std::isnan( fb_positions[idx] ) ) {
-                max_error =
-                    std::max( max_error, std::abs( fb_positions[idx] - group_avg_positions[g] ) );
+                const double position = fb_positions[idx];
+                max_error = std::max(
+                    max_error,
+                    std::abs( nearest_target( idx, position, group_avg_positions[g] ) - position ) );
               }
             }
           }

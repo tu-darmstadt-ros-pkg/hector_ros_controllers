@@ -992,6 +992,125 @@ TEST_F( CollisionCheckerTest, BroadphaseMatchesBruteForceAthena )
   }
 }
 
+TEST_F( CollisionCheckerTest, LinkPairPaddingLetsFlippersPassCloserThanTheCollisionPadding )
+{
+  // Athena 2026-12-22: a front flipper turned backwards passes the back flipper's pivot
+  // with 1.8 cm to spare, so a 3 cm padding blocked a turn the flippers make without play.
+  const std::string urdf = loadUrdfFile( "athena.urdf" );
+  const std::string srdf = loadUrdfFile( "athena.srdf" );
+  const std::vector<std::string> flippers = { "flipper_fl_joint", "flipper_fr_joint",
+                                              "flipper_bl_joint", "flipper_br_joint" };
+  constexpr double kPadding = 0.03;
+  constexpr double kFlipperPadding = 0.005;
+
+  for ( const bool broadphase : { false, true } ) {
+    SCOPED_TRACE( broadphase ? "broadphase" : "brute force" );
+    CollisionChecker checker( node_, kPadding, 0.0 );
+    checker.setBroadphase( broadphase );
+    ASSERT_TRUE( checker.initFromXml( urdf, srdf, flippers ) );
+    checker.setSafetyZoneThreshold( 0.1 );
+    const Eigen::VectorXd q = toQ( checker, { { "flipper_fl_joint", -M_PI },
+                                              { "flipper_fr_joint", 0.0 },
+                                              { "flipper_bl_joint", 0.0 },
+                                              { "flipper_br_joint", 0.0 } } );
+
+    const auto front_back_distance = [&checker]( const CollisionResult &result ) {
+      double closest = std::numeric_limits<double>::infinity();
+      for ( const auto &pair : result.safety_zone_pairs ) {
+        const auto [a, b] = checker.getPairNames( pair.pair_index );
+        if ( ( a.rfind( "flipper_fl_link", 0 ) == 0 && b.rfind( "flipper_bl_link", 0 ) == 0 ) ||
+             ( a.rfind( "flipper_bl_link", 0 ) == 0 && b.rfind( "flipper_fl_link", 0 ) == 0 ) ) {
+          closest = std::min( closest, pair.distance );
+        }
+      }
+      return closest;
+    };
+
+    const double measured = front_back_distance( checker.checkCollisionQ( q ) );
+    ASSERT_GT( measured, kFlipperPadding );
+    ASSERT_LT( measured, kPadding ) << "the collision padding must block this pose";
+    ASSERT_TRUE( checker.lastResult().in_collision );
+
+    EXPECT_GT( checker.setLinkPairPadding( "flipper_bl_link", "flipper_fl_link", kFlipperPadding ),
+               0u );
+    const auto &result = checker.checkCollisionQ( q );
+    EXPECT_FALSE( result.in_collision );
+    EXPECT_NEAR( front_back_distance( result ), measured, 1e-9 ) << "distances stay real";
+    for ( const auto &pair : result.safety_zone_pairs ) {
+      const auto [a, b] = checker.getPairNames( pair.pair_index );
+      const bool front = a.rfind( "flipper_fl_link", 0 ) == 0 || b.rfind( "flipper_fl_link", 0 ) == 0;
+      const bool back = a.rfind( "flipper_bl_link", 0 ) == 0 || b.rfind( "flipper_bl_link", 0 ) == 0;
+      const double expected = front && back ? kFlipperPadding : kPadding;
+      EXPECT_DOUBLE_EQ( pair.padding, expected ) << a << " <-> " << b;
+      EXPECT_DOUBLE_EQ( checker.pairPadding( pair.pair_index ), expected ) << a << " <-> " << b;
+    }
+
+    checker.clearLinkPairPaddings();
+    EXPECT_TRUE( checker.checkCollisionQ( q ).in_collision );
+    EXPECT_NEAR( front_back_distance( checker.lastResult() ), measured, 1e-9 );
+  }
+}
+
+TEST_F( CollisionCheckerTest, MinimumClearanceIsThePairClosestToItsPadding )
+{
+  const std::unordered_map<std::string, double> positions = {
+      { "joint1", 0.3 }, { "joint2", 0.7 }, { "joint3", -0.4 }, { "joint4", 0.2 } };
+  const auto link_of = []( const std::string &geometry ) {
+    return geometry.substr( 0, geometry.rfind( '_' ) );
+  };
+  auto probe = makeChecker( 0.0, 0.0 );
+  probe->setSafetyZoneThreshold( 10.0 );
+  const auto pairs = probe->checkCollisionQ( toQ( *probe, positions ) ).safety_zone_pairs;
+  ASSERT_GT( pairs.size(), 1u );
+  const auto &closest = pairs.front();
+  const auto [closest_a, closest_b] = probe->getPairNames( closest.pair_index );
+  const CollisionResult::PairInfo *next = nullptr;
+  for ( const auto &pair : pairs ) {
+    const auto [a, b] = probe->getPairNames( pair.pair_index );
+    if ( std::minmax( link_of( a ), link_of( b ) ) !=
+         std::minmax( link_of( closest_a ), link_of( closest_b ) ) ) {
+      next = &pair;
+      break;
+    }
+  }
+  ASSERT_NE( next, nullptr );
+  // The closest pair keeps no padding, so the next one ends up closer to its padding
+  const double padding = next->distance - closest.distance + 0.01;
+
+  for ( const bool broadphase : { false, true } ) {
+    SCOPED_TRACE( broadphase ? "broadphase" : "brute force" );
+    auto checker = makeChecker( padding );
+    checker->setBroadphase( broadphase );
+    ASSERT_GT( checker->setLinkPairPadding( link_of( closest_a ), link_of( closest_b ), 0.0 ), 0u );
+
+    const auto &result = checker->checkCollisionQ( toQ( *checker, positions ) );
+    EXPECT_EQ( result.min_clearance_pair_index, next->pair_index );
+    EXPECT_NEAR( result.min_clearance, next->distance - padding, 1e-9 );
+    EXPECT_DOUBLE_EQ( result.min_clearance_padding, padding );
+    EXPECT_EQ( result.min_distance_pair_index, closest.pair_index ) << "still the closest pair";
+    EXPECT_NEAR( result.min_distance, closest.distance, 1e-9 );
+    EXPECT_DOUBLE_EQ( result.min_distance_padding, 0.0 );
+  }
+}
+
+TEST_F( CollisionCheckerTest, LinkPairPaddingNeverExceedsTheCollisionPadding )
+{
+  auto checker = makeChecker( 0.02 );
+  const auto [first, second] = checker->getPairNames( 0 );
+  ASSERT_FALSE( first.empty() );
+  const auto link_of = []( const std::string &geometry ) {
+    return geometry.substr( 0, geometry.rfind( '_' ) );
+  };
+  ASSERT_GT( checker->setLinkPairPadding( link_of( first ), link_of( second ), 0.5 ), 0u );
+  EXPECT_DOUBLE_EQ( checker->pairPadding( 0 ), 0.02 );
+
+  checker->updateCollisionPadding( 0.01 );
+  checker->setLinkPairPadding( link_of( first ), link_of( second ), 0.004 );
+  EXPECT_DOUBLE_EQ( checker->pairPadding( 0 ), 0.004 );
+
+  EXPECT_EQ( checker->setLinkPairPadding( "no_such_link", link_of( second ), 0.0 ), 0u );
+}
+
 // ============================================================================
 // Safety-zone pair capping (QP support API)
 // ============================================================================
@@ -1097,6 +1216,42 @@ TEST_F( CollisionCheckerTest, ContactEdgeNeedsTheReleaseMarginToEnd )
 
   EXPECT_TRUE( observeWithPadding( d - 2.0 * kMargin ).collision_ended );
   EXPECT_TRUE( observeWithPadding( d + 0.001 ).collision_started ) << "a new episode";
+}
+
+TEST_F( CollisionCheckerTest, ContactEndsBeyondThePairsOwnPadding )
+{
+  auto checker = makeChecker();
+  std::vector<std::string> joints;
+  for ( pinocchio::JointIndex jid = 1; jid < ref_model_.joints.size(); ++jid ) {
+    joints.push_back( ref_model_.names[jid] );
+  }
+  safety_position_controller::CollisionObserver observer( checker.get(), joints, {}, {} );
+  const std::vector<double> positions( joints.size(), 0.0 );
+  constexpr double kMargin = safety_position_controller::CollisionObserver::kContactReleaseMargin;
+  const auto link_of = []( const std::string &geometry ) {
+    return geometry.substr( 0, geometry.rfind( '_' ) );
+  };
+  checker->setSafetyZoneThreshold( 10.0 );
+  const auto pairs = checker->checkCollisionQ( toQ( *checker, {} ) ).safety_zone_pairs;
+  ASSERT_GT( pairs.size(), 1u );
+  const auto &closest = pairs.front();
+  const auto [closest_a, closest_b] = checker->getPairNames( closest.pair_index );
+  ASSERT_GT( closest.distance, 2.0 * kMargin );
+  ASSERT_GT( pairs[1].distance, closest.distance + 0.001 + 2.0 * kMargin );
+  const auto observe = [&]() {
+    return observer.observe( true, positions, true, Eigen::VectorXd(), 0.05 );
+  };
+
+  checker->updateCollisionPadding( closest.distance + 0.001 );
+  ASSERT_TRUE( observe().collision_started );
+  EXPECT_DOUBLE_EQ( observer.lastContactPadding(), closest.distance + 0.001 );
+
+  const double pair_padding = closest.distance - 2.0 * kMargin;
+  ASSERT_GT( checker->setLinkPairPadding( link_of( closest_a ), link_of( closest_b ), pair_padding ),
+             0u );
+  EXPECT_TRUE( observe().collision_ended ) << "the pair is beyond its own padding and the margin";
+  EXPECT_NEAR( observer.lastMinDistance(), closest.distance, 1e-9 );
+  EXPECT_DOUBLE_EQ( observer.lastMinDistancePadding(), pair_padding );
 }
 
 TEST_F( CollisionCheckerTest, FilterKeepsExactlyTheInfluenceablePairs )

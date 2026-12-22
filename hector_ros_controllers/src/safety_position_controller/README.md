@@ -84,7 +84,7 @@ cases: the collision check and the safety boxes need to know where the robot is.
 | Reference leash, deviation boxes, tracking leash | active | dropped |
 | A reference that stops being updated | is reached and held | is consumed, so the joint brakes |
 | A cycle the pipeline cannot run | leaves the last command, which holds | writes zero velocity |
-| Park released by | a target that differs from the abandoned one | letting the demand go and asking again |
+| Park released by | a target that differs from the abandoned one | a demand that differs from the abandoned one, or letting go and asking again |
 | A joint jammed by something the QP cannot see | stalls and parks | keeps pushing while the demand is held |
 
 The last row is a consequence of the row above it, not an oversight. Stall is reported when

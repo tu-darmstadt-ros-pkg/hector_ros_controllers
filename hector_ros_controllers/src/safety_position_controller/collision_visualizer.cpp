@@ -257,7 +257,6 @@ void CollisionVisualizer::captureGeometry( const CollisionChecker &checker, Snap
   const auto &geom_model = checker.geometryModel();
   const auto &geom_data = checker.geometryData();
   const auto &fresh = checker.nearestPointsFresh();
-  const double padding = checker.collisionPadding();
 
   snap.geometry.resize( geom_model.geometryObjects.size() );
   for ( std::size_t i = 0; i < snap.geometry.size(); ++i ) {
@@ -272,9 +271,9 @@ void CollisionVisualizer::captureGeometry( const CollisionChecker &checker, Snap
       continue; // pruned by the broadphase: its distance is from an earlier cycle
     }
     const double distance = geom_data.distanceResults[k].min_distance;
-    const ContactState state = distance <= 0.0       ? ContactState::Penetrating
-                               : distance <= padding ? ContactState::InPadding
-                                                     : ContactState::Safe;
+    const ContactState state = distance <= 0.0                        ? ContactState::Penetrating
+                               : distance <= checker.pairPadding( k ) ? ContactState::InPadding
+                                                                      : ContactState::Safe;
     if ( state == ContactState::Safe ) {
       continue;
     }
@@ -291,7 +290,6 @@ void CollisionVisualizer::captureLines( const CollisionChecker &checker, const L
   const auto &geom_data = checker.geometryData();
   const auto &result = checker.lastResult();
   const auto &fresh = checker.nearestPointsFresh();
-  const double padding = checker.collisionPadding();
   const std::size_t num_pairs = checker.geometryModel().collisionPairs.size();
   const double kNoDirection = std::numeric_limits<double>::quiet_NaN();
   const auto push = [&snap]( const coal::DistanceResult &dres, const double distance,
@@ -307,7 +305,7 @@ void CollisionVisualizer::captureLines( const CollisionChecker &checker, const L
       if ( !fresh[k] || !nearestPointsValid( dres ) ) {
         continue;
       }
-      if ( dres.min_distance <= padding ) {
+      if ( dres.min_distance <= checker.pairPadding( k ) ) {
         push( dres, dres.min_distance, kNoDirection, LineKind::Collision );
       } else if ( safety_zone_threshold > 0.0 && dres.min_distance < safety_zone_threshold ) {
         push( dres, dres.min_distance, pairDirection( directional, num_pairs, k ), LineKind::Zone );
@@ -323,7 +321,7 @@ void CollisionVisualizer::captureLines( const CollisionChecker &checker, const L
     if ( !nearestPointsValid( dres ) ) {
       continue;
     }
-    if ( pair.distance <= padding ) {
+    if ( pair.distance <= pair.padding ) {
       push( dres, pair.distance, kNoDirection, LineKind::Collision );
     } else {
       push( dres, pair.distance, pairDirection( directional, num_pairs, pair.pair_index ),

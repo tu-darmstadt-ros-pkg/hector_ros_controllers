@@ -76,7 +76,11 @@ public:
   const std::vector<std::string> &unmodeledJoints() const { return unmodeled_joints_; }
 
   double lastMinDistance() const { return last_min_distance_; }
-  std::size_t lastMinDistancePairIndex() const { return last_min_distance_pair_index_; }
+  double lastMinDistancePadding() const { return last_min_distance_padding_; }
+  /// Distance of the pair closest to its padding [m]
+  double lastContactDistance() const { return last_contact_distance_; }
+  double lastContactPadding() const { return last_contact_padding_; }
+  std::size_t lastContactPairIndex() const { return last_contact_pair_index_; }
   /// Safety-zone pairs of the last observation, empty when there were none. Points into
   /// the checker's latched result and stays valid until the next observe().
   const std::vector<CollisionResult::PairInfo> &lastSafetyZonePairs() const;
@@ -101,7 +105,10 @@ private:
   std::vector<std::string> unmodeled_joints_;
   const std::vector<CollisionResult::PairInfo> *last_safety_zone_pairs_{ nullptr };
   double last_min_distance_{ std::numeric_limits<double>::max() };
-  std::size_t last_min_distance_pair_index_{ std::numeric_limits<std::size_t>::max() };
+  double last_min_distance_padding_{ 0.0 };
+  double last_contact_distance_{ std::numeric_limits<double>::max() };
+  double last_contact_padding_{ 0.0 };
+  std::size_t last_contact_pair_index_{ std::numeric_limits<std::size_t>::max() };
   bool was_in_collision_{ false };
   bool observed_{ false }; ///< last observe() produced a valid collision state
 };

@@ -820,10 +820,39 @@ TEST_F( SyncGroupVelocityToPositionControllerTest, ContinuousJointNotClamped )
   // Command velocity at max_velocity for many cycles -> should exceed any typical limit
   // max_velocity defaults to 1.0, so 500 cycles * 0.01 * 1.0 = 5.0 rad
   hector_test::reference( *controller_, 0 ) = 10.0; // clamped to max_velocity (1.0)
-  for ( int i = 0; i < 500; i++ ) { callUpdate(); }
+  for ( int i = 0; i < 500; i++ ) {
+    callUpdate();
+    setPosition( 0, hw_cmd_values_[0] ); // the joint follows, so the lead bound stays slack
+  }
 
   // Should have integrated freely past any typical revolute limit
   EXPECT_GT( hw_cmd_values_[0], 3.14159 );
+}
+
+TEST_F( SyncGroupVelocityToPositionControllerTest, BlockedJointTargetLeadsByAtMostMaxPositionLead )
+{
+  // Athena 2026-12-22: a flipper blocked by a collision while the stick held on. The target
+  // ran more than half a turn ahead and the safety controller downstream turned the other way.
+  joints_ = { "joint4" };
+  initController();
+  configureController();
+  setupHardwareInterfaces();
+  activateController();
+
+  hector_test::reference( *controller_, 0 ) = -1.0;
+  for ( int i = 0; i < 500; i++ ) { // 5 rad of stick, the joint stays at 0
+    callUpdate();
+    ASSERT_GE( controller_->desired_positions_[0], -1.0 - 1e-9 ) << "wound up in cycle " << i;
+  }
+  EXPECT_NEAR( controller_->desired_positions_[0], -1.0, 1e-9 ) << "still pushing at the lead";
+  EXPECT_LT( hw_cmd_values_[0], -0.9 );
+
+  // The blockage clears and the joint follows, the target moves on the same way
+  for ( int i = 0; i < 100; i++ ) {
+    setPosition( 0, hw_cmd_values_[0] );
+    callUpdate();
+  }
+  EXPECT_LT( controller_->desired_positions_[0], -1.9 );
 }
 
 // Verify desired_positions_ does not wind up past joint limits

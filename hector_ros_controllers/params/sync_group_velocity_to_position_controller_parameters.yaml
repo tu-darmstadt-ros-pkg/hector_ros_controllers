@@ -48,6 +48,11 @@ sync_group_velocity_to_position_controller:
   max_acceleration: {type: double, default_value: 2.0, description: Trapezoidal accel for drive/sync action profiles (rad/s^2)}
   max_deceleration: {type: double, default_value: 4.0, description: Trapezoidal decel for braking on vel_cmd -> 0 (rad/s^2)}
 
+  # A blocked joint keeps pushing at this lead instead of winding the target up. Keep it above
+  # the downstream SafetyPositionController's tracking_leash, so the push reaches the leash,
+  # and below pi, where a continuous target past half a turn would name the other direction.
+  max_position_lead: {type: double, default_value: 1.0, description: How far the integrated target may lead the measured position (rad), validation: {bounds<>: [0.01, 3.0]}}
+
   # --- Misc ----------------------------------------------------------------
   # Below this measured velocity a joint is treated as "at rest" for state
   # transitions out of STOPPING. Mostly affects edge cases at very low speeds.

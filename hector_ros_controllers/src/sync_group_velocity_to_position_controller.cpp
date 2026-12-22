@@ -116,6 +116,7 @@ controller_interface::CallbackReturn SyncGroupVelocityToPositionController::read
   // Initialize limits to NaN (= no limit) by default
   joint_lower_limits_.assign( joints_.size(), std::numeric_limits<double>::quiet_NaN() );
   joint_upper_limits_.assign( joints_.size(), std::numeric_limits<double>::quiet_NaN() );
+  joint_continuous_.assign( joints_.size(), false );
 
   kp_ = params_.kp;
   kd_ = params_.kd;
@@ -127,6 +128,7 @@ controller_interface::CallbackReturn SyncGroupVelocityToPositionController::read
   max_velocity_ = params_.max_velocity;
   max_acceleration_ = params_.max_acceleration;
   max_deceleration_ = params_.max_deceleration;
+  max_position_lead_ = params_.max_position_lead;
   velocity_command_timeout_ = params_.velocity_command_timeout;
 
   // Build group index map and RT buffers for group actions.
@@ -140,6 +142,7 @@ controller_interface::CallbackReturn SyncGroupVelocityToPositionController::read
   std::sort( group_names_.begin(), group_names_.end() );
   for ( size_t i = 0; i < group_names_.size(); ++i ) { group_index_map_[group_names_[i]] = i; }
   rt_group_action_cmds_.resize( group_names_.size() );
+  monitor_group_action_cmds_.resize( group_names_.size() );
   group_action_states_ = std::vector<std::atomic<GroupActionState>>( group_names_.size() );
   for ( auto &state : group_action_states_ ) { state.store( GroupActionState::IDLE ); }
   group_last_rt_state_.assign( group_names_.size(), GroupActionState::IDLE );
@@ -179,6 +182,7 @@ void SyncGroupVelocityToPositionController::parse_joint_limits_from_urdf()
     }
 
     if ( urdf_joint->type == urdf::Joint::CONTINUOUS ) {
+      joint_continuous_[i] = true;
       RCLCPP_DEBUG( get_node()->get_logger(), "Joint '%s' is continuous, no position limits",
                     joints_[i].c_str() );
       continue;
@@ -702,6 +706,10 @@ double SyncGroupVelocityToPositionController::pos_pd_control( size_t joint_idx, 
   const double dt = period.seconds();
   // feedforward position from velocity command
   desired_positions_[joint_idx] += vel_command * dt;
+  // A blocked joint would otherwise wind the target up without bound
+  const double measured = joint_position_states_[joint_idx];
+  desired_positions_[joint_idx] = std::clamp(
+      desired_positions_[joint_idx], measured - max_position_lead_, measured + max_position_lead_ );
   // PD control to achieve desired velocity
   const double vel_p = kp_ * ( vel_command - joint_velocity_states_[joint_idx] ) * dt;
   const double vel_d = kd_ * joint_velocity_states_[joint_idx] * dt;

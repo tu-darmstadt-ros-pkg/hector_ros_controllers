@@ -252,6 +252,9 @@ SafetyPositionController::on_activate( const rclcpp_lifecycle::State & )
 
   if ( collision_checker_ ) {
     collision_checker_->updateCollisionPadding( params_.collision_padding );
+    if ( !apply_link_pair_paddings() ) {
+      return controller_interface::CallbackReturn::ERROR;
+    }
     collision_checker_->updateCollisionCacheEpsilon( params_.collision_cache_epsilon );
     if ( params_.debug_visualize_collisions || params_.publish_collision_distances ) {
       if ( !collision_visualizer_ ) {
@@ -539,6 +542,7 @@ SafetyPositionController::update_and_write_commands( const rclcpp::Time &time,
   // Flagged only once the snapshot has caught up with this cycle, otherwise the event
   // status could still report the previous cycle's stall/park state.
   diagnostics_->updateSnapshot( pipeline_.get(), collision_observer_->lastMinDistance(),
+                                collision_observer_->lastMinDistancePadding(),
                                 collision_observer_->lastSafetyZonePairs().size(),
                                 last_manipulability_ );
   if ( status_event ) {
@@ -650,6 +654,38 @@ void SafetyPositionController::write_commands( const rclcpp::Time &time,
   diagnostics_->captureJointStateOut( time, commands );
 }
 
+bool SafetyPositionController::apply_link_pair_paddings()
+{
+  collision_checker_->clearLinkPairPaddings();
+  for ( const auto &name : params_.padded_link_pairs ) {
+    const auto &pair = params_.link_pair_paddings.padded_link_pairs_map.at( name );
+    if ( pair.links.size() != 2 ) {
+      RCLCPP_ERROR( get_node()->get_logger(),
+                    "link_pair_paddings.%s.links must name exactly two links, got %zu.",
+                    name.c_str(), pair.links.size() );
+      return false;
+    }
+    if ( !( pair.padding <= params_.collision_padding ) ) {
+      RCLCPP_ERROR(
+          get_node()->get_logger(),
+          "link_pair_paddings.%s.padding (%.4f) must be at most collision_padding (%.4f).",
+          name.c_str(), pair.padding, params_.collision_padding );
+      return false;
+    }
+    const std::size_t matched =
+        collision_checker_->setLinkPairPadding( pair.links[0], pair.links[1], pair.padding );
+    if ( matched == 0 ) {
+      RCLCPP_ERROR( get_node()->get_logger(),
+                    "link_pair_paddings.%s: no checked collision pair between '%s' and '%s'.",
+                    name.c_str(), pair.links[0].c_str(), pair.links[1].c_str() );
+      return false;
+    }
+    RCLCPP_INFO( get_node()->get_logger(), "Padding %.4f m between '%s' and '%s' (%zu pairs).",
+                 pair.padding, pair.links[0].c_str(), pair.links[1].c_str(), matched );
+  }
+  return true;
+}
+
 bool SafetyPositionController::setup_pipeline_on_activate()
 {
   const size_t n = params_.joints.size();
@@ -746,18 +782,20 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
                                     pipeline_->commandedPositions(), params_.collision_safety_zone );
   if ( snapshot.collision_started ) {
     const auto &pairs = collision_observer_->lastSafetyZonePairs();
-    const auto num_pairs = std::count_if( pairs.begin(), pairs.end(), [this]( const auto &pair ) {
-      return pair.distance <= params_.collision_padding;
+    const auto num_pairs = std::count_if( pairs.begin(), pairs.end(), []( const auto &pair ) {
+      return pair.distance <= pair.padding;
     } );
     diagnostics_->recordEvent( { .type = Event::Type::ContactStarted,
-                                 .min_distance = collision_observer_->lastMinDistance(),
-                                 .pair_index = collision_observer_->lastMinDistancePairIndex(),
+                                 .min_distance = collision_observer_->lastContactDistance(),
+                                 .padding = collision_observer_->lastContactPadding(),
+                                 .pair_index = collision_observer_->lastContactPairIndex(),
                                  .num_pairs = static_cast<std::size_t>( num_pairs ) } );
     status_event = true;
   }
   if ( snapshot.collision_ended ) {
     diagnostics_->recordEvent( { .type = Event::Type::ContactEnded,
-                                 .min_distance = collision_observer_->lastMinDistance() } );
+                                 .min_distance = collision_observer_->lastContactDistance(),
+                                 .padding = collision_observer_->lastContactPadding() } );
     status_event = true;
   }
   if ( snapshot.observation.checks_active && !snapshot.observation.state_valid ) {
@@ -786,12 +824,14 @@ bool SafetyPositionController::run_safety_pipeline( const rclcpp::Time &time,
   const auto events = pipeline_->step( snapshot.observation );
   if ( events.stall.stalled ) {
     diagnostics_->recordStall( Event::Type::Stalled, *pipeline_,
-                               collision_observer_->lastMinDistance() );
+                               collision_observer_->lastMinDistance(),
+                               collision_observer_->lastMinDistancePadding() );
     status_event = true;
   }
   if ( events.stall.parked ) {
     diagnostics_->recordStall( Event::Type::Parked, *pipeline_,
-                               collision_observer_->lastMinDistance() );
+                               collision_observer_->lastMinDistance(),
+                               collision_observer_->lastMinDistancePadding() );
     status_event = true;
   }
   if ( events.stall.resumed ) {

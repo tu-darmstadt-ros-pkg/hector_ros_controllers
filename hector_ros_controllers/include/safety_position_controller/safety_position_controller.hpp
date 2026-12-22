@@ -43,7 +43,8 @@ using CmdType = std_msgs::msg::Float64MultiArray;
  * "interface_type" selects joint positions or joint velocities. Velocity demands are
  * consumed every cycle and expire after "velocity_command_timeout".
  *
- * - Enforces joint position/velocity limits; continuous joints take the shortest path.
+ * - Enforces joint position/velocity limits; the first continuous reference after none takes
+ *   the shortest path, later ones keep their turns.
  * - Optional self-collision check via CollisionChecker (URDF + SRDF).
  * - Optional current-limit control (stiff/compliant) toggled by service.
  *   - Assumes actuator uses current values as limits in position control mode.
@@ -186,6 +187,9 @@ private:
    * @return true on success
    */
   bool setup_pipeline_on_activate();
+
+  /// Hand 'padded_link_pairs' to the collision checker; false on a pair it cannot apply.
+  bool apply_link_pair_paddings();
 
   /**
    * @brief Safety pipeline cycle: prepare (desired velocity, boxes, park), collision

@@ -24,7 +24,7 @@ A **safety layer for joint position commands**, usable both
 
     * *Chained mode*: consumes reference interfaces from an upstream controller.
     * *Non-chained mode*: acts as a position controller driven by `Float64MultiArray` on `~/commands`. A message whose length is not exactly the joint count is dropped whole and the previous reference kept — a prefix would leave the joints it does not name on an older command's targets.
-* **Continuous joint handling**: continuous joints always take the shortest path to the target, and the command integrates freely while the hardware reports wrapped angles.
+* **Continuous joint handling**: the first valid reference after initialization or reference loss takes the shortest path, later references keep their accumulated turns even when they run more than half a turn ahead of the command, and the command integrates freely while the hardware reports wrapped angles.
 * **Joint limit enforcement**: the reference is clamped to the URDF limits, and the QP brakes into them along a discrete braking envelope so a limit is approached, not overshot.
 * **Self-collision avoidance by velocity damper (dual active-set QP)**: rather than scaling the whole command down, each cycle solves a small dense QP over joint velocities that tracks the desired velocity subject to
     * per-joint velocity and acceleration boxes (`acceleration_limits`, `deceleration_scale`),
@@ -65,6 +65,7 @@ A **safety layer for joint position commands**, usable both
 | `check_self_collisions`            | `bool`     | `true`  | Enables self-collision damper constraints. Configuration is refused if enabled with zero collision pairs. *(read-only)* |
 | `use_broadphase`                   | `bool`     | `true`  | AABB-tree broadphase before narrow-phase GJK (3–5× speedup). *(read-only)*                                          |
 | `collision_padding`                | `double`   | `0.01`  | Minimum allowed link-to-link distance [m]. Bounds: [0.0, 1.0].                                                       |
+| `padded_link_pairs`                | `string[]` | `[]`    | Names of link pairs with their own, smaller padding, each set as `link_pair_paddings.<name>.links` (two URDF links) and `.padding` [m], at most `collision_padding`. For parts that pass closely by design, such as flippers without play. |
 | `collision_safety_zone`            | `double`   | `0.05`  | Outer damper zone [m]; a pair inside it constrains the approach speed. Must be > `collision_padding`.                |
 | `collision_cache_epsilon`          | `double`   | `1e-6`  | Pose change [rad] below which the previous collision result is reused. Bounds: [0.0, 0.01].                          |
 | `acceleration_limits.*.limit`      | `double`   | `8.0`   | Per-joint speed-up limit [rad/s²]. Bounds: [0.001, 10000.0].                                                         |
@@ -184,6 +185,8 @@ Converts **velocity references** into **position commands** for joint hardware. 
 
 * **Feedforward integration with PD velocity tracking:**
     * Integrates velocity commands into a desired position trajectory.
+    * The desired position leads the measured one by at most `max_position_lead`, so a blocked joint keeps pushing without winding its target up.
+    * Continuous joints must report unwrapped multi-turn positions, the target is compared with the measurement directly.
     * A proportional term corrects for velocity tracking error (commanded vs actual).
     * A derivative term damps acceleration to prevent overshoot and oscillation.
 * **Velocity clamping:**
@@ -208,11 +211,13 @@ Converts **velocity references** into **position commands** for joint hardware. 
     * Works in both chained and standalone modes.
 * **Drive flipper group action** (`~/drive_flipper_group`):
     * Drives all joints in a synchronous group to a target position using trapezoidal velocity profiles.
+    * A continuous joint takes the shortest turn to the target angle instead of unwinding to the absolute joint value.
     * Configurable target position, max velocity, and max acceleration per goal (defaults to `upright_position`, `max_velocity`, `max_acceleration` parameters).
     * **Immediately cancelled** when a non-zero velocity command arrives for any joint in the group.
     * Goals targeting a group that is already running another goal are **rejected** at goal acceptance — clients must cancel the in-flight goal first.
 * **Sync flipper group action** (`~/sync_flipper_group`):
     * Drives each joint in the requested groups to the average position of its group.
+    * Continuous joints meet at the same physical angle the short way, so a joint may stay whole turns apart in joint space.
     * Supports syncing **multiple groups simultaneously** in a single action call. Empty `group_names` = sync all groups.
     * Uses per-joint trapezoidal profiles (each joint may travel a different distance).
     * **Immediately cancelled** when a non-zero velocity command arrives for any joint in a synced group.
