@@ -152,6 +152,7 @@ private:
   double max_velocity_;
   double max_acceleration_;
   double max_deceleration_;
+  double max_position_lead_;
 
   // Braking profiles (per synchronous group, or per ungrouped joint)
   std::vector<TrapezoidalProfile> braking_profiles_;

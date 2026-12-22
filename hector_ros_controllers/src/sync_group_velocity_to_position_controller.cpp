@@ -128,6 +128,7 @@ controller_interface::CallbackReturn SyncGroupVelocityToPositionController::read
   max_velocity_ = params_.max_velocity;
   max_acceleration_ = params_.max_acceleration;
   max_deceleration_ = params_.max_deceleration;
+  max_position_lead_ = params_.max_position_lead;
   velocity_command_timeout_ = params_.velocity_command_timeout;
 
   // Build group index map and RT buffers for group actions.
@@ -705,6 +706,10 @@ double SyncGroupVelocityToPositionController::pos_pd_control( size_t joint_idx, 
   const double dt = period.seconds();
   // feedforward position from velocity command
   desired_positions_[joint_idx] += vel_command * dt;
+  // A blocked joint would otherwise wind the target up without bound
+  const double measured = joint_position_states_[joint_idx];
+  desired_positions_[joint_idx] = std::clamp(
+      desired_positions_[joint_idx], measured - max_position_lead_, measured + max_position_lead_ );
   // PD control to achieve desired velocity
   const double vel_p = kp_ * ( vel_command - joint_velocity_states_[joint_idx] ) * dt;
   const double vel_d = kd_ * joint_velocity_states_[joint_idx] * dt;

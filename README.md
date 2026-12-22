@@ -184,6 +184,7 @@ Converts **velocity references** into **position commands** for joint hardware. 
 
 * **Feedforward integration with PD velocity tracking:**
     * Integrates velocity commands into a desired position trajectory.
+    * The desired position leads the measured one by at most `max_position_lead`, so a blocked joint keeps pushing without winding its target up.
     * A proportional term corrects for velocity tracking error (commanded vs actual).
     * A derivative term damps acceleration to prevent overshoot and oscillation.
 * **Velocity clamping:**
