@@ -24,7 +24,7 @@ A **safety layer for joint position commands**, usable both
 
     * *Chained mode*: consumes reference interfaces from an upstream controller.
     * *Non-chained mode*: acts as a position controller driven by `Float64MultiArray` on `~/commands`. A message whose length is not exactly the joint count is dropped whole and the previous reference kept — a prefix would leave the joints it does not name on an older command's targets.
-* **Continuous joint handling**: continuous joints always take the shortest path to the target, and the command integrates freely while the hardware reports wrapped angles.
+* **Continuous joint handling**: a new target for a continuous joint takes the shortest path, a reference that keeps moving keeps its turns even when it runs more than half a turn ahead, and the command integrates freely while the hardware reports wrapped angles.
 * **Joint limit enforcement**: the reference is clamped to the URDF limits, and the QP brakes into them along a discrete braking envelope so a limit is approached, not overshot.
 * **Self-collision avoidance by velocity damper (dual active-set QP)**: rather than scaling the whole command down, each cycle solves a small dense QP over joint velocities that tracks the desired velocity subject to
     * per-joint velocity and acceleration boxes (`acceleration_limits`, `deceleration_scale`),

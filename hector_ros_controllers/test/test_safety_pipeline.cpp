@@ -379,6 +379,37 @@ TEST( SafetyPipeline, BlockedJointKeepsPushingAtTheLeash )
   EXPECT_NEAR( pipeline.commandedPositions()[0], settled, 1e-9 ) << "the leash must not creep";
 }
 
+TEST( SafetyPipeline, ContinuousReferenceRunningAheadByMoreThanHalfATurnIsNotMirrored )
+{
+  // Athena 2026-12-22: a flipper blocked by a collision while the stick held on. The
+  // upstream reference ran ahead past half a turn, the shortest path then pointed the
+  // other way and the flipper swung back at full speed once the contact cleared.
+  auto cfg = makeConfig( 1 );
+  cfg.joints[0].type = spc::JointType::CONTINUOUS;
+  cfg.tracking_leash = 0.2;
+  Pipeline pipeline( cfg );
+
+  std::vector<double> measured{ 0.0 }; // blocked
+  double reference = 0.0;
+  for ( int i = 0; i < 500; ++i ) {
+    reference -= kVMax * kDt;
+    pipeline.prepare( { reference }, measured, false, kDt );
+    pipeline.step( {} );
+    ASSERT_LE( pipeline.commandedPositions()[0], 1e-9 )
+        << "turned against the reference at lead " << -reference << " rad";
+  }
+  ASSERT_LT( reference, -M_PI - 1.0 );
+
+  // The blockage clears, the joint must keep turning the way it was asked to
+  double previous = pipeline.commandedPositions()[0];
+  for ( int i = 0; i < 100; ++i ) {
+    cycle( pipeline, { reference }, measured );
+    ASSERT_LE( pipeline.commandedPositions()[0], previous + 1e-9 ) << "reversed in cycle " << i;
+    previous = pipeline.commandedPositions()[0];
+  }
+  EXPECT_LT( previous, -0.5 );
+}
+
 TEST( SafetyPipeline, ReferenceOutsideThePositionLimitsHoldsWithoutStalling )
 {
   // A joint resting beyond its limit (e.g. after a bypass expired at a fold position)

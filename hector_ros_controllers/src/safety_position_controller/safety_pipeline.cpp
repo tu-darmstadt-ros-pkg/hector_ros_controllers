@@ -83,6 +83,7 @@ SafetyPipeline::SafetyPipeline( Config config )
   input_.hold.assign( n, 0 );
   reference_.assign( n, std::numeric_limits<double>::quiet_NaN() );
   parked_reference_.assign( n, std::numeric_limits<double>::quiet_NaN() );
+  unwrapped_reference_.assign( n, std::numeric_limits<double>::quiet_NaN() );
 }
 
 bool SafetyPipeline::prepare( const std::vector<double> &reference,
@@ -99,6 +100,9 @@ bool SafetyPipeline::prepare( const std::vector<double> &reference,
 
   if ( !state_valid_ ) {
     for ( std::size_t i = 0; i < n; ++i ) { cmd_[static_cast<Eigen::Index>( i )] = measured[i]; }
+    // The measurement may be wrapped, so the next reference anchors to the rebased command
+    std::fill( unwrapped_reference_.begin(), unwrapped_reference_.end(),
+               std::numeric_limits<double>::quiet_NaN() );
     vel_.setZero();
     monitor_.resetStall();
     state_valid_ = true;
@@ -146,13 +150,23 @@ bool SafetyPipeline::prepare( const std::vector<double> &reference,
     }
 
     double diff = 0.0;
-    if ( std::isfinite( reference[i] ) ) {
+    if ( !std::isfinite( reference[i] ) ) {
+      unwrapped_reference_[i] = std::numeric_limits<double>::quiet_NaN();
+    } else {
+      double target = reference[i];
+      if ( joint.type == JointType::CONTINUOUS ) {
+        // A new reference takes the shortest path from the command, a moving one keeps its
+        // turns, so a lead beyond half a turn is never mirrored into the other direction
+        const double anchor =
+            std::isfinite( unwrapped_reference_[i] ) ? unwrapped_reference_[i] : cmd_[idx];
+        unwrapped_reference_[i] = anchor + get_signed_distance( anchor, reference[i] );
+        target = unwrapped_reference_[i];
+      }
       // Keep the tracked target reachable. Widened to include the current command so a
       // joint resting outside its limits is held rather than asked to move further.
-      const double target = std::clamp( reference[i], std::min( input_.q_lo[idx], cmd_[idx] ),
-                                        std::max( input_.q_hi[idx], cmd_[idx] ) );
-      diff = ( joint.type == JointType::CONTINUOUS ) ? get_signed_distance( cmd_[idx], target )
-                                                     : ( target - cmd_[idx] );
+      target = std::clamp( target, std::min( input_.q_lo[idx], cmd_[idx] ),
+                           std::max( input_.q_hi[idx], cmd_[idx] ) );
+      diff = target - cmd_[idx];
       if ( config_.reference_leash_time > 0.0 ) {
         const double leash = config_.qp.v_max[idx] * config_.reference_leash_time;
         diff = std::clamp( diff, -leash, leash );
